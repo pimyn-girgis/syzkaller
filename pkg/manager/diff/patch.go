@@ -20,7 +20,16 @@ const (
 )
 
 func PatchFocusAreas(cfg *mgrconfig.Config, gitPatches [][]byte, baseHashes, patchedHashes map[string]string) {
-	funcs := modifiedSymbols(baseHashes, patchedHashes)
+	addFocusAreas(cfg, modifiedSymbols(baseHashes, patchedHashes), affectedFiles(gitPatches))
+}
+
+// FileFocusAreas configures focus areas from a pre-filtered list of modified files
+// without whole-kernel modified symbol hashes.
+func FileFocusAreas(cfg *mgrconfig.Config, files []string) {
+	addFocusAreas(cfg, nil, files)
+}
+
+func addFocusAreas(cfg *mgrconfig.Config, funcs, files []string) {
 	if len(funcs) > 0 {
 		log.Logf(0, "adding modified_functions to focus areas: %q", funcs)
 		var regexps []string
@@ -37,14 +46,13 @@ func PatchFocusAreas(cfg *mgrconfig.Config, gitPatches [][]byte, baseHashes, pat
 			})
 	}
 
-	direct := affectedFiles(gitPatches)
-	if len(direct) > 0 {
-		log.Logf(0, "adding directly modified files to focus areas: %q", direct)
+	if len(files) > 0 {
+		log.Logf(0, "adding directly modified files to focus areas: %q", files)
 		cfg.Experimental.FocusAreas = append(cfg.Experimental.FocusAreas,
 			mgrconfig.FocusArea{
 				Name: filesArea,
 				Filter: mgrconfig.CovFilterCfg{
-					Files: direct,
+					Files: slices.Clone(files),
 				},
 				Weight: 3.0,
 			})

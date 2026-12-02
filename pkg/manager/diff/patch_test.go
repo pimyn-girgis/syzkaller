@@ -89,3 +89,27 @@ func TestModifiedSymbols(t *testing.T) {
 		assert.Equal(t, []string{"function", "function2"}, modifiedSymbols(base, patched))
 	})
 }
+
+func TestFileFocusAreas(t *testing.T) {
+	t.Run("non-empty", func(t *testing.T) {
+		cfg := &mgrconfig.Config{}
+		FileFocusAreas(cfg, []string{"net/ipv4/tcp.c", "net/core/sock.c"})
+		assert.Equal(t, []mgrconfig.FocusArea{
+			{
+				Name: filesArea,
+				Filter: mgrconfig.CovFilterCfg{
+					Files: []string{"net/ipv4/tcp.c", "net/core/sock.c"},
+				},
+				Weight: 3.0,
+			},
+			{
+				Weight: 1.0,
+			},
+		}, cfg.Experimental.FocusAreas)
+	})
+	t.Run("empty", func(t *testing.T) {
+		cfg := &mgrconfig.Config{}
+		FileFocusAreas(cfg, nil)
+		assert.Empty(t, cfg.Experimental.FocusAreas)
+	})
+}
