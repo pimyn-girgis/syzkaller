@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"time"
 
 	pkgbuild "github.com/google/syzkaller/pkg/build"
@@ -61,6 +62,10 @@ func Run(ctx context.Context, params *Params) error {
 	if err != nil {
 		return err
 	}
+	focusRules, err := compilePathRules(params.Config.FocusPaths)
+	if err != nil {
+		return err
+	}
 	if shouldSkipFuzzing(params.BaseSymbols, params.PatchedSymbols) {
 		return ErrSkipFuzzing
 	}
@@ -74,11 +79,19 @@ func Run(ctx context.Context, params *Params) error {
 		return fmt.Errorf("failed to complete the patched config: %w", err)
 	}
 
-	var patches [][]byte
-	if params.Series != nil {
-		patches = params.Series.PatchBodies()
+	if len(focusRules) > 0 {
+		var files []string
+		if params.Series != nil {
+			files = filterFilesByPathRules(params.Series.ModifiedFiles(), focusRules)
+		}
+		diff.FileFocusAreas(patched, files)
+	} else {
+		var patches [][]byte
+		if params.Series != nil {
+			patches = params.Series.PatchBodies()
+		}
+		diff.PatchFocusAreas(patched, patches, params.BaseSymbols.Text, params.PatchedSymbols.Text)
 	}
-	diff.PatchFocusAreas(patched, patches, params.BaseSymbols.Text, params.PatchedSymbols.Text)
 	if params.Series != nil {
 		setupAIFocusAreas(params.Config, patched, params.Series)
 	}
@@ -108,7 +121,7 @@ func Run(ctx context.Context, params *Params) error {
 			PatchedOnly:        bugs,
 			BaseCrashes:        baseCrashes,
 			Store:              params.Store,
-			MaxTriageTime:      params.Timeout / 2,
+			MaxTriageTime:      maxTriageDuration(params.Timeout),
 			FuzzToReachPatched: fuzzToReachPatched(params.Config),
 			IgnoreCrash: func(ctx context.Context, title string) (bool, error) {
 				if !titleRe.MatchString(title) {
@@ -290,6 +303,75 @@ func compileTitleFilter(config *api.FuzzConfig) (*regexp.Regexp, error) {
 		return nil, fmt.Errorf("invalid BugTitleRe regexp: %w", err)
 	}
 	return re, nil
+}
+
+const maxCorpusTriageTime = 30 * time.Minute
+
+// FuzzDuration resolves the campaign duration, preferring FuzzConfig.FuzzTime over defaultTime.
+func FuzzDuration(defaultTime string, config *api.FuzzConfig) (time.Duration, error) {
+	raw := defaultTime
+	if config != nil && config.FuzzTime != "" {
+		raw = config.FuzzTime
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("fuzz duration must be positive: %s", raw)
+	}
+	return d, nil
+}
+
+func maxTriageDuration(timeout time.Duration) time.Duration {
+	return min(timeout/2, maxCorpusTriageTime)
+}
+
+type compiledPathRule struct {
+	include []*regexp.Regexp
+	exclude []*regexp.Regexp
+}
+
+func compilePathRules(rules []api.PathRule) ([]compiledPathRule, error) {
+	compiled := make([]compiledPathRule, 0, len(rules))
+	for _, rule := range rules {
+		var cr compiledPathRule
+		for _, p := range rule.Include {
+			re, err := regexp.Compile(p)
+			if err != nil {
+				return nil, fmt.Errorf("invalid focus_paths include regexp %q: %w", p, err)
+			}
+			cr.include = append(cr.include, re)
+		}
+		for _, p := range rule.Exclude {
+			re, err := regexp.Compile(p)
+			if err != nil {
+				return nil, fmt.Errorf("invalid focus_paths exclude regexp %q: %w", p, err)
+			}
+			cr.exclude = append(cr.exclude, re)
+		}
+		compiled = append(compiled, cr)
+	}
+	return compiled, nil
+}
+
+func filterFilesByPathRules(files []string, rules []compiledPathRule) []string {
+	var out []string
+	for _, file := range files {
+		matched := slices.ContainsFunc(rules, func(r compiledPathRule) bool {
+			return len(r.include) > 0 && matchesAny(r.include, file) && !matchesAny(r.exclude, file)
+		})
+		if matched {
+			out = append(out, file)
+		}
+	}
+	return out
+}
+
+func matchesAny(regexps []*regexp.Regexp, file string) bool {
+	return slices.ContainsFunc(regexps, func(re *regexp.Regexp) bool {
+		return re.MatchString(file)
+	})
 }
 
 func fuzzToReachPatched(config *api.FuzzConfig) time.Duration {

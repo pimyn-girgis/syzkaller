@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/syzkaller/pkg/debugtracer"
@@ -231,18 +232,11 @@ func (triager *seriesTriager) buildTestTarget(ctx context.Context, series *api.S
 		Arch:          result.Arch,
 		EnableConfigs: triager.aiVerdict.EnableConfigs,
 	}
-	fuzzCfg := new(api.FuzzConfig)
-	if target.FuzzConfig != nil {
-		*fuzzCfg = *target.FuzzConfig
-	}
-	fuzzCfg.FocusSymbols = triager.aiVerdict.FocusSymbols
-	fuzzCfg.BaseCommit = result.Commit
-	fuzzCfg.BaseTree = result.Tree.Name
 	testTarget := &api.TestTarget{
 		Base:    base,
 		Patched: base,
 		Track:   target.Track,
-		Fuzz:    fuzzCfg,
+		Fuzz:    buildFuzzConfigs(series, result, target, triager.aiVerdict.FocusSymbols),
 	}
 	testTarget.Patched.SeriesID = series.ID
 	retestFindings, err := triager.client.ListPreviousFindings(ctx, &api.ListPreviousFindingsReq{
@@ -260,6 +254,28 @@ func (triager *seriesTriager) buildTestTarget(ctx context.Context, series *api.S
 		}
 	}
 	return testTarget, nil
+}
+
+func buildFuzzConfigs(series *api.Series, result *SelectResult, target *triage.MergedFuzzConfig,
+	focusSymbols []string) []*api.FuzzConfig {
+	var fuzzCfgs []*api.FuzzConfig
+	for _, src := range target.FuzzConfigs {
+		if src == nil {
+			continue
+		}
+		fuzzCfg := new(api.FuzzConfig)
+		*fuzzCfg = *src
+		if len(fuzzCfg.FocusPaths) == 0 {
+			fuzzCfg.FocusSymbols = slices.Clone(focusSymbols)
+		}
+		fuzzCfg.BaseCommit = result.Commit
+		fuzzCfg.BaseTree = result.Tree.Name
+		if series.IsStableRC() && fuzzCfg.FuzzTime == "" {
+			fuzzCfg.FuzzTime = api.StableRCFuzzDuration
+		}
+		fuzzCfgs = append(fuzzCfgs, fuzzCfg)
+	}
+	return fuzzCfgs
 }
 
 func (triager *seriesTriager) prepareJobTask(

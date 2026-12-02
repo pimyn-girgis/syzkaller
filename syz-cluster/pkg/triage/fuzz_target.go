@@ -4,6 +4,7 @@
 package triage
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 
@@ -11,14 +12,31 @@ import (
 )
 
 func SelectFuzzConfigs(series *api.Series, targets []*api.FuzzTriageTarget) []*api.KernelFuzzConfig {
-	// Large stable RCs touch many subsystems across the kernel; fuzz them unfocused.
+	ret := selectByPaths(targets, series.ModifiedFiles())
+	// Large stable RCs touch many subsystems across the kernel; include the unfocused fallback
+	// so the main campaign runs unfocused while retaining matched corpora and priority targets.
 	if series.IsStableRC() && len(series.Patches) > api.MaxRCFocusedPatches {
-		return defaultTargets(targets)
+		defaults := defaultTargets(targets)
+		return append(filterToDefaultGroups(ret, defaults), defaults...)
 	}
-	if ret := selectByPaths(targets, series.ModifiedFiles()); len(ret) > 0 {
+	if len(ret) > 0 {
 		return ret
 	}
 	return defaultTargets(targets)
+}
+
+func filterToDefaultGroups(configs, defaults []*api.KernelFuzzConfig) []*api.KernelFuzzConfig {
+	allowed := make(map[fuzzGroupKey]bool, len(defaults))
+	for _, cfg := range defaults {
+		allowed[fuzzGroupKey{cfg.KernelConfig, cfg.Track, cfg.BugTitleRe}] = true
+	}
+	var ret []*api.KernelFuzzConfig
+	for _, cfg := range configs {
+		if allowed[fuzzGroupKey{cfg.KernelConfig, cfg.Track, cfg.BugTitleRe}] {
+			ret = append(ret, cfg)
+		}
+	}
+	return ret
 }
 
 func filterTargets(targets []*api.FuzzTriageTarget, match func(*api.FuzzTriageTarget) bool) []*api.KernelFuzzConfig {
@@ -84,29 +102,37 @@ func expandCampaigns(config *api.FuzzTriageTarget) []*api.KernelFuzzConfig {
 		if c.CorpusURL == "" {
 			c.CorpusURL = config.CorpusURL
 		}
+		c.Priority = c.Priority || config.Priority
+		if c.Priority && len(config.PathRegexps) > 0 {
+			c.PathRule = &api.PathRule{
+				Include: slices.Clone(config.PathRegexps),
+				Exclude: slices.Clone(config.ExcludePathRegexps),
+			}
+		}
 		ret = append(ret, &c)
 	}
 	return ret
 }
 
+type fuzzGroupKey struct {
+	config     string
+	track      string
+	bugTitleRe string
+}
+
 type MergedFuzzConfig struct {
 	KernelConfig string
 	Track        string
-	FuzzConfig   *api.FuzzConfig
+	FuzzConfigs  []*api.FuzzConfig
 }
 
 func MergeKernelFuzzConfigs(configs []*api.KernelFuzzConfig) []*MergedFuzzConfig {
-	type groupKey struct {
-		config     string
-		track      string
-		bugTitleRe string
-	}
-	groups := map[groupKey][]*api.KernelFuzzConfig{}
-	var orderedKeys []groupKey
+	groups := map[fuzzGroupKey][]*api.KernelFuzzConfig{}
+	var orderedKeys []fuzzGroupKey
 	for _, config := range configs {
 		// Some of the different fuzz configs may still be merged together,
 		// e.g. if they only differ in the syscall lists and corpuses.
-		key := groupKey{config.KernelConfig, config.Track, config.BugTitleRe}
+		key := fuzzGroupKey{config.KernelConfig, config.Track, config.BugTitleRe}
 		if _, ok := groups[key]; !ok {
 			orderedKeys = append(orderedKeys, key)
 		}
@@ -118,20 +144,72 @@ func MergeKernelFuzzConfigs(configs []*api.KernelFuzzConfig) []*MergedFuzzConfig
 		ret = append(ret, &MergedFuzzConfig{
 			KernelConfig: key.config,
 			Track:        key.track,
-			FuzzConfig:   mergeFuzzConfigs(groups[key]),
+			FuzzConfigs:  mergeCampaignGroup(groups[key]),
 		})
 	}
 	return ret
 }
 
+func mergeCampaignGroup(configs []*api.KernelFuzzConfig) []*api.FuzzConfig {
+	mainCfg := mergeFuzzConfigs(configs)
+	if len(mainCfg.Focus) > 0 {
+		return []*api.FuzzConfig{mainCfg}
+	}
+	// When a series broadens to an unfocused campaign (e.g. on large stable/LTS RCs),
+	// also emit dedicated force-focused campaigns for matched high-priority subsystems
+	// (such as KVM and networking) sharing the same base/patched kernel builds.
+	var (
+		priorityOrder []string
+		byFocus       = map[string][]*api.KernelFuzzConfig{}
+	)
+	for _, cfg := range configs {
+		if !cfg.Priority || cfg.Focus == "" {
+			continue
+		}
+		if _, ok := byFocus[cfg.Focus]; !ok {
+			priorityOrder = append(priorityOrder, cfg.Focus)
+		}
+		byFocus[cfg.Focus] = append(byFocus[cfg.Focus], cfg)
+	}
+	var ret []*api.FuzzConfig
+	for _, focus := range priorityOrder {
+		prioCfg := mergeFuzzConfigs(byFocus[focus])
+		prioCfg.Label = fmt.Sprintf("Fuzz (%s)", focus)
+		for _, cfg := range byFocus[focus] {
+			if cfg.PathRule == nil || len(cfg.PathRule.Include) == 0 {
+				continue
+			}
+			rule := api.PathRule{
+				Include: unique(cfg.PathRule.Include),
+			}
+			if len(cfg.PathRule.Exclude) > 0 {
+				rule.Exclude = unique(cfg.PathRule.Exclude)
+			}
+			exists := slices.ContainsFunc(prioCfg.FocusPaths, func(r api.PathRule) bool {
+				return slices.Equal(r.Include, rule.Include) && slices.Equal(r.Exclude, rule.Exclude)
+			})
+			if !exists {
+				prioCfg.FocusPaths = append(prioCfg.FocusPaths, rule)
+			}
+		}
+		ret = append(ret, prioCfg)
+	}
+	ret = append(ret, mainCfg)
+	return ret
+}
+
 func mergeFuzzConfigs(configs []*api.KernelFuzzConfig) *api.FuzzConfig {
 	var ret api.FuzzConfig
+	var unfocusedSkipCover bool
 	for _, config := range configs {
 		ret.Focus = append(ret.Focus, config.Focus)
 		if config.CorpusURL != "" {
 			ret.CorpusURLs = append(ret.CorpusURLs, config.CorpusURL)
 		}
 		ret.SkipCoverCheck = ret.SkipCoverCheck || config.SkipCoverCheck
+		if config.Focus == "" {
+			unfocusedSkipCover = unfocusedSkipCover || config.SkipCoverCheck
+		}
 		// Must be the same.
 		ret.BugTitleRe = config.BugTitleRe
 	}
@@ -139,6 +217,7 @@ func mergeFuzzConfigs(configs []*api.KernelFuzzConfig) *api.FuzzConfig {
 		// If there's at least one unfocused target,
 		// we fuzz everything this way.
 		ret.Focus = nil
+		ret.SkipCoverCheck = unfocusedSkipCover
 	} else {
 		ret.Focus = unique(ret.Focus)
 	}

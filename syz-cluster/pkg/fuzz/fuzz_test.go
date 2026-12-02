@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	pkgbuild "github.com/google/syzkaller/pkg/build"
 	"github.com/google/syzkaller/pkg/db"
@@ -221,4 +222,101 @@ func TestFilterFindingCandidates(t *testing.T) {
 	candidates := FilterFindingCandidates(bugs)
 	require.Len(t, candidates, 1)
 	assert.Equal(t, "candidate crash 1", candidates[0].Title)
+}
+
+func TestFuzzDurationAndMaxTriageDuration(t *testing.T) {
+	d, err := FuzzDuration("3h", &api.FuzzConfig{})
+	require.NoError(t, err)
+	assert.Equal(t, 3*time.Hour, d)
+
+	d, err = FuzzDuration("3h", &api.FuzzConfig{FuzzTime: api.StableRCFuzzDuration})
+	require.NoError(t, err)
+	assert.Equal(t, 12*time.Hour, d)
+
+	_, err = FuzzDuration("3h", &api.FuzzConfig{FuzzTime: "bad"})
+	require.Error(t, err)
+
+	_, err = FuzzDuration("3h", &api.FuzzConfig{FuzzTime: "0s"})
+	require.Error(t, err)
+
+	_, err = FuzzDuration("3h", &api.FuzzConfig{FuzzTime: "-1h"})
+	require.Error(t, err)
+
+	_, err = FuzzDuration("0s", nil)
+	require.Error(t, err)
+
+	assert.Equal(t, 7*time.Minute+30*time.Second, maxTriageDuration(15*time.Minute))
+	assert.Equal(t, 30*time.Minute, maxTriageDuration(3*time.Hour))
+	assert.Equal(t, 30*time.Minute, maxTriageDuration(12*time.Hour))
+}
+
+func TestCompileAndFilterFilesByPathRules(t *testing.T) {
+	t.Run("basic-include-and-exclude", func(t *testing.T) {
+		rules, err := compilePathRules([]api.PathRule{
+			{
+				Include: []string{"^net/"},
+				Exclude: []string{"^net/bluetooth/"},
+			},
+		})
+		require.NoError(t, err)
+		got := filterFilesByPathRules([]string{
+			"fs/ext4/inode.c",
+			"net/bluetooth/hci.c",
+			"net/ipv4/tcp.c",
+		}, rules)
+		assert.Equal(t, []string{"net/ipv4/tcp.c"}, got)
+	})
+
+	t.Run("per-rule-isolation", func(t *testing.T) {
+		rules, err := compilePathRules([]api.PathRule{
+			{
+				Include: []string{"^net/"},
+				Exclude: []string{"^net/bluetooth/"},
+			},
+			{
+				Include: []string{`^net/bluetooth/6lowpan\.c$`},
+			},
+		})
+		require.NoError(t, err)
+		got := filterFilesByPathRules([]string{
+			"fs/ext4/inode.c",
+			"net/bluetooth/6lowpan.c",
+			"net/bluetooth/hci.c",
+			"net/ipv4/tcp.c",
+		}, rules)
+		assert.Equal(t, []string{"net/bluetooth/6lowpan.c", "net/ipv4/tcp.c"}, got)
+	})
+
+	t.Run("empty-match-and-empty-include", func(t *testing.T) {
+		rules, err := compilePathRules([]api.PathRule{
+			{
+				Include: []string{"^net/"},
+			},
+			{
+				Exclude: []string{"^net/"},
+			},
+		})
+		require.NoError(t, err)
+		got := filterFilesByPathRules([]string{"fs/ext4/inode.c", "mm/mmap.c"}, rules)
+		assert.Empty(t, got)
+	})
+
+	t.Run("invalid-include-regexp", func(t *testing.T) {
+		_, err := compilePathRules([]api.PathRule{
+			{
+				Include: []string{"["},
+			},
+		})
+		require.Error(t, err)
+	})
+
+	t.Run("invalid-exclude-regexp", func(t *testing.T) {
+		_, err := compilePathRules([]api.PathRule{
+			{
+				Include: []string{"^net/"},
+				Exclude: []string{"["},
+			},
+		})
+		require.Error(t, err)
+	})
 }

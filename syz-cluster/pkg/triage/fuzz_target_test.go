@@ -82,8 +82,8 @@ func TestSelectFuzzConfigs(t *testing.T) {
 			series:   makeStableRCSeries("net/core/sock.c", api.MaxRCFocusedPatches),
 		},
 		{
-			testName: "large-stable-rc-uses-unfocused-fallback",
-			result:   []*api.KernelFuzzConfig{mainline},
+			testName: "large-stable-rc-includes-matched-and-unfocused-fallback",
+			result:   []*api.KernelFuzzConfig{net, mainline},
 			series:   makeStableRCSeries("net/core/sock.c", api.MaxRCFocusedPatches+1),
 		},
 	}
@@ -94,6 +94,23 @@ func TestSelectFuzzConfigs(t *testing.T) {
 			assert.Equal(t, test.result, ret)
 		})
 	}
+
+	t.Run("large-stable-rc-filters-non-default-tracks", func(t *testing.T) {
+		kasanNet := &api.KernelFuzzConfig{Track: "KASAN", KernelConfig: "kasan_cfg", Focus: "net"}
+		kmsanNet := &api.KernelFuzzConfig{Track: "KMSAN", KernelConfig: "kmsan_cfg", Focus: "net"}
+		kasanDefault := &api.KernelFuzzConfig{Track: "KASAN", KernelConfig: "kasan_cfg"}
+		trackTargets := []*api.FuzzTriageTarget{
+			{
+				PathRegexps: []string{"^net/"},
+				Campaigns:   []*api.KernelFuzzConfig{kasanNet, kmsanNet},
+			},
+			{
+				Campaigns: []*api.KernelFuzzConfig{kasanDefault},
+			},
+		}
+		series := makeStableRCSeries("net/core/sock.c", api.MaxRCFocusedPatches+1)
+		assert.Equal(t, []*api.KernelFuzzConfig{kasanNet, kasanDefault}, SelectFuzzConfigs(series, trackTargets))
+	})
 }
 
 func TestMergeKernelFuzzConfigs(t *testing.T) {
@@ -102,15 +119,19 @@ func TestMergeKernelFuzzConfigs(t *testing.T) {
 			{
 				KernelConfig: "kasan_config",
 				Track:        "KASAN",
-				FuzzConfig: &api.FuzzConfig{
-					Focus: []string{"net"},
+				FuzzConfigs: []*api.FuzzConfig{
+					{
+						Focus: []string{"net"},
+					},
 				},
 			},
 			{
 				KernelConfig: "kmsan_config",
 				Track:        "KMSAN",
-				FuzzConfig: &api.FuzzConfig{
-					Focus: []string{"net"},
+				FuzzConfigs: []*api.FuzzConfig{
+					{
+						Focus: []string{"net"},
+					},
 				},
 			},
 		}, MergeKernelFuzzConfigs([]*api.KernelFuzzConfig{
@@ -131,8 +152,10 @@ func TestMergeKernelFuzzConfigs(t *testing.T) {
 			{
 				KernelConfig: "kasan_config",
 				Track:        "KASAN",
-				FuzzConfig: &api.FuzzConfig{
-					Focus: []string{"bpf", "net"},
+				FuzzConfigs: []*api.FuzzConfig{
+					{
+						Focus: []string{"bpf", "net"},
+					},
 				},
 			},
 		}, MergeKernelFuzzConfigs([]*api.KernelFuzzConfig{
@@ -145,6 +168,100 @@ func TestMergeKernelFuzzConfigs(t *testing.T) {
 				Track:        "KASAN",
 				KernelConfig: "kasan_config",
 				Focus:        "bpf",
+			},
+		}))
+	})
+	t.Run("priority-split-when-unfocused", func(t *testing.T) {
+		assert.Equal(t, []*MergedFuzzConfig{
+			{
+				KernelConfig: "kasan_config",
+				Track:        "KASAN",
+				FuzzConfigs: []*api.FuzzConfig{
+					{
+						Label: "Fuzz (kvm)",
+						Focus: []string{"kvm"},
+						FocusPaths: []api.PathRule{
+							{
+								Include: []string{"^arch/x86/kvm/"},
+								Exclude: []string{"^include/kvm/arm_"},
+							},
+						},
+						CorpusURLs: []string{"root.db"},
+					},
+					{
+						Label: "Fuzz (net)",
+						Focus: []string{"net"},
+						FocusPaths: []api.PathRule{
+							{
+								Include: []string{"^net/"},
+								Exclude: []string{"^net/bluetooth/"},
+							},
+							{
+								Include: []string{`^net/bluetooth/6lowpan\.c$`},
+							},
+						},
+						CorpusURLs: []string{"net.db"},
+					},
+					{
+						Focus:      nil,
+						CorpusURLs: []string{"fs.db", "net.db", "root.db"},
+					},
+				},
+			},
+		}, MergeKernelFuzzConfigs([]*api.KernelFuzzConfig{
+			{
+				Track:        "KASAN",
+				KernelConfig: "kasan_config",
+				Focus:        "kvm",
+				Priority:     true,
+				PathRule: &api.PathRule{
+					Include: []string{"^arch/x86/kvm/"},
+					Exclude: []string{"^include/kvm/arm_"},
+				},
+				CorpusURL: "root.db",
+			},
+			{
+				Track:        "KASAN",
+				KernelConfig: "kasan_config",
+				Focus:        "net",
+				Priority:     true,
+				PathRule: &api.PathRule{
+					Include: []string{"^net/"},
+					Exclude: []string{"^net/bluetooth/"},
+				},
+				CorpusURL: "net.db",
+			},
+			{
+				Track:        "KASAN",
+				KernelConfig: "kasan_config",
+				Focus:        "net",
+				Priority:     true,
+				PathRule: &api.PathRule{
+					Include: []string{`^net/bluetooth/6lowpan\.c$`},
+				},
+				CorpusURL: "net.db",
+			},
+			{
+				Track:        "KASAN",
+				KernelConfig: "kasan_config",
+				Focus:        "net",
+				Priority:     true,
+				PathRule: &api.PathRule{
+					Include: []string{`^net/bluetooth/6lowpan\.c$`},
+				},
+				CorpusURL: "net.db",
+			},
+			{
+				Track:        "KASAN",
+				KernelConfig: "kasan_config",
+				Focus:        "fs",
+				CorpusURL:    "fs.db",
+			},
+			{
+				Track:        "KASAN",
+				KernelConfig: "kasan_config",
+				Focus:        "",
+				CorpusURL:    "root.db",
 			},
 		}))
 	})
@@ -188,6 +305,24 @@ func TestMergeFuzzConfigs(t *testing.T) {
 				CorpusURL:      "url1",
 				BugTitleRe:     "regexp",
 				SkipCoverCheck: true,
+			},
+		}))
+	})
+	t.Run("unfocused-ignores-focused-skip-cover-check", func(t *testing.T) {
+		assert.Equal(t, &api.FuzzConfig{
+			Focus:          nil,
+			CorpusURLs:     []string{"mm.db", "root.db"},
+			SkipCoverCheck: false,
+		}, mergeFuzzConfigs([]*api.KernelFuzzConfig{
+			{
+				Focus:          api.FocusMM,
+				CorpusURL:      "mm.db",
+				SkipCoverCheck: true,
+			},
+			{
+				Focus:          "",
+				CorpusURL:      "root.db",
+				SkipCoverCheck: false,
 			},
 		}))
 	})
@@ -317,14 +452,68 @@ func TestDefaultFuzzTargetsSelection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			configs := MergeKernelFuzzConfigs(SelectFuzzConfigs(makeTestSeries(tc.files), targets))
 			require.Len(t, configs, 1)
-			assert.Equal(t, tc.wantFocus, configs[0].FuzzConfig.Focus)
-			assert.Equal(t, tc.skipCoverCheck, configs[0].FuzzConfig.SkipCoverCheck)
-			assert.NotEmpty(t, configs[0].FuzzConfig.CorpusURLs)
+			require.Len(t, configs[0].FuzzConfigs, 1)
+			fuzzCfg := configs[0].FuzzConfigs[0]
+			assert.Equal(t, tc.wantFocus, fuzzCfg.Focus)
+			assert.Equal(t, tc.skipCoverCheck, fuzzCfg.SkipCoverCheck)
+			assert.NotEmpty(t, fuzzCfg.CorpusURLs)
 			if tc.wantCorpora != nil {
-				assert.Equal(t, tc.wantCorpora, configs[0].FuzzConfig.CorpusURLs)
+				assert.Equal(t, tc.wantCorpora, fuzzCfg.CorpusURLs)
 			}
 		})
 	}
+}
+
+func TestDefaultFuzzTargetsLargeStableRC(t *testing.T) {
+	targets := api.DefaultFuzzTargets()
+	files := []string{
+		"arch/x86/kvm/vmx/vmx.c",
+		"net/ipv4/tcp.c",
+		"fs/nfs/inode.c",
+		"mm/mmap.c",
+	}
+	for len(files) <= api.MaxRCFocusedPatches {
+		files = append(files, "mm/mmap.c")
+	}
+	series := makeTestSeries(files)
+	series.XStable = "review"
+	series.XKernelTestBranch = "linux-6.12.y"
+
+	configs := MergeKernelFuzzConfigs(SelectFuzzConfigs(series, targets))
+	require.Len(t, configs, 1)
+	require.Len(t, configs[0].FuzzConfigs, 3)
+
+	kvmCfg := configs[0].FuzzConfigs[0]
+	assert.Equal(t, "Fuzz (kvm)", kvmCfg.Label)
+	assert.Equal(t, []string{api.FocusKVM}, kvmCfg.Focus)
+	assert.False(t, kvmCfg.SkipCoverCheck)
+	require.Len(t, kvmCfg.FocusPaths, 1)
+	assert.Equal(t, api.PathRule{
+		Include: []string{"^arch/x86/(kvm/|include/.*/(kvm|svm|vmx))|^virt/kvm/|^include/(.*/)?kvm"},
+		Exclude: []string{"^include/kvm/arm_"},
+	}, kvmCfg.FocusPaths[0])
+
+	netCfg := configs[0].FuzzConfigs[1]
+	assert.Equal(t, "Fuzz (net)", netCfg.Label)
+	assert.Equal(t, []string{api.FocusNet}, netCfg.Focus)
+	assert.False(t, netCfg.SkipCoverCheck)
+	assert.Equal(t, []string{
+		"https://storage.googleapis.com/syzkaller/corpus/ci-upstream-net-kasan-gce-corpus.db",
+	}, netCfg.CorpusURLs)
+	require.Len(t, netCfg.FocusPaths, 2)
+	assert.NotEmpty(t, netCfg.FocusPaths[0].Exclude)
+	assert.Empty(t, netCfg.FocusPaths[1].Exclude)
+
+	mainCfg := configs[0].FuzzConfigs[2]
+	assert.Empty(t, mainCfg.Label)
+	assert.Nil(t, mainCfg.Focus)
+	assert.Empty(t, mainCfg.FocusPaths)
+	assert.False(t, mainCfg.SkipCoverCheck)
+	assert.Equal(t, []string{
+		"https://storage.googleapis.com/syzkaller/corpus/ci-upstream-kasan-gce-root-corpus.db",
+		"https://storage.googleapis.com/syzkaller/corpus/ci-upstream-net-kasan-gce-corpus.db",
+		"https://storage.googleapis.com/syzkaller/corpus/ci2-upstream-fs-corpus.db",
+	}, mainCfg.CorpusURLs)
 }
 
 func makeTestSeries(files []string) *api.Series {
