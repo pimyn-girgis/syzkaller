@@ -189,7 +189,7 @@
                     <th>Status</th>
                     <td>{{.Status}}</td>
                 </tr>
-                {{if or (not .SkipReason.IsNull) .TriageLogURI .TriageTrajectoryURI.Valid}}
+                {{if or .TriageLogURI .TriageTrajectoryURI.Valid}}
                 <tr>
                     <th>Triaged</th>
                     <td>
@@ -201,6 +201,11 @@
                             <a href="/sessions/{{.ID}}/triage_trajectory" target="_blank">[Trajectory]</a>
                         {{end}}
                     </td>
+                </tr>
+                {{else if not .SkipReason.IsNull}}
+                <tr>
+                    <th>Skip Reason</th>
+                    <td>{{.SkipReason.StringVal}}</td>
                 </tr>
                 {{end}}
                 {{if .LogURI}}

@@ -2,7 +2,7 @@
     <main class="container-fluid my-4">
       <div class="chart-wrapper mb-5" id="processed">
         <h2 class="h4"><a href="#processed" class="text-decoration-none text-reset">Processed Patch Series (weekly)</a></h2>
-        <p class="text-muted small">How many patch series have been extracted/triaged/built/fuzzed each week.</p>
+        <p class="text-muted small">How many patch series have been extracted/triaged/built/fuzzed or skipped each week.</p>
         <div id="processed_chart_div" style="width: 100%; height: 400px;"></div>
         <p class="text-muted small">Click and drag to zoom into a time range. Right-click to reset.</p>
       </div>
@@ -102,7 +102,7 @@
         <h2 class="h4"><a href="#distribution" class="text-decoration-none text-reset">Status Distribution (weekly)</a></h2>
         <p class="text-muted small">
           <b>Processed:</b> Among the processed series, how many have been actually fuzzed.<br />
-          <b>Skipped:</b> Among the processed series, how many were skipped during triage (e.g. because no proper base commit was found).<br />
+          <b>Skipped:</b> Among the processed series, how many were skipped before fuzzing (e.g. superseded by a newer version or skipped during triage because no proper base commit was found).<br />
           <b>Some steps skipped:</b> Among the processed series, how often did we skip the fuzzing step (e.g. because the patch/patch series did not modify the code we compile).
         </p>
         <div id="distribution_chart_div" style="width: 100%; height: 400px;"></div>

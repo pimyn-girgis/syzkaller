@@ -121,6 +121,31 @@ func TestPatchContentType(t *testing.T) {
 	}
 }
 
+func TestSkippedSeriesPage(t *testing.T) {
+	env, ctx := app.TestEnvironment(t)
+	client := controller.TestServer(t, env)
+	ids := controller.UploadTestSeries(t, ctx, client, controller.DummySeries())
+	const reason = "newer version v2 is already available"
+	require.NoError(t, db.NewSessionRepository(env.Spanner).Skip(ctx, ids.SessionID, reason))
+
+	_, baseURL := testServer(t, env)
+	get := func(url string) string {
+		resp, err := http.Get(url)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, url)
+		return string(body)
+	}
+
+	get(baseURL)
+	body := get(baseURL + "/series/" + ids.SeriesID)
+	assert.Contains(t, body, "<th>Skip Reason</th>")
+	assert.Contains(t, body, reason)
+	assert.NotContains(t, body, "<th>Triaged</th>")
+}
+
 func testServer(t *testing.T, env *app.AppEnvironment) (*dashboardHandler, string) {
 	handler, err := newHandler(env)
 	require.NoError(t, err)
