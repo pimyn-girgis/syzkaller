@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/spanner"
 	"github.com/google/syzkaller/syz-cluster/pkg/api"
 	"github.com/google/syzkaller/syz-cluster/pkg/app"
 	"github.com/google/syzkaller/syz-cluster/pkg/controller"
@@ -261,6 +262,199 @@ func TestRecoverStartedSession(t *testing.T) {
 	stop()
 }
 
+func TestSkipOlderSeriesVersions(t *testing.T) {
+	workflows := newMockedWorkflows()
+	processor, client, env, ctx := prepareProcessorTestWithEnv(t, workflows)
+	processor.parallelWorkflows = 1
+
+	baseTime := time.Date(2025, time.January, 1, 12, 0, 0, 0, time.UTC)
+	v2 := uploadVersionedSeries(t, ctx, client, 2, baseTime.Add(time.Hour))
+	v3 := uploadVersionedSeries(t, ctx, client, 3, baseTime.Add(2*time.Hour))
+	v4 := uploadVersionedSeries(t, ctx, client, 4, baseTime.Add(3*time.Hour))
+
+	// Direct sessions on older versions are skipped, while job sessions must still run.
+	v2Direct, err := client.UploadSession(ctx, &api.NewSession{
+		ExtID:         "series-v2",
+		DirectRequest: true,
+		ReportLevel:   api.ReportLevelAll,
+	})
+	require.NoError(t, err)
+
+	expectedCreated := map[string]struct{}{
+		v4.SessionID: {},
+	}
+	report := controller.UploadTestSessionReport(t, env, v4.SessionID)
+	job := &db.Job{
+		ID:       "job-1",
+		ExtID:    "ext-job-1",
+		Type:     db.JobPatchTest,
+		ReportID: report.ID,
+		Reporter: report.Reporter,
+	}
+	require.NoError(t, db.NewJobRepository(env.Spanner).Insert(ctx, job, nil))
+	v2Job := &db.Session{
+		SeriesID:  v2.SeriesID,
+		CreatedAt: baseTime,
+		JobID:     spanner.NullString{StringVal: job.ID, Valid: true},
+	}
+	require.NoError(t, processor.sessionRepo.Insert(ctx, v2Job))
+	expectedCreated[v2Job.ID] = struct{}{}
+
+	stop := startTestLoop(t, ctx, processor)
+	for range len(expectedCreated) {
+		workflows.finish <- struct{}{}
+	}
+	awaitNoUnfinishedSessions(t, ctx, processor.sessionRepo)
+	stop()
+
+	assert.Empty(t, workflows.finish)
+	assert.Equal(t, expectedCreated, workflows.created)
+
+	for _, id := range []string{v2.SessionID, v2Direct.ID, v3.SessionID} {
+		session, err := processor.sessionRepo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, session)
+		assert.Equal(t, db.SessionStatusSkipped, session.Status())
+		assert.False(t, session.StartedAt.IsNull())
+		assert.True(t, session.StartedAt.Time.Equal(session.FinishedAt.Time))
+		assert.Equal(t, "newer version v4 is already available", session.SkipReason.StringVal)
+	}
+	for id := range expectedCreated {
+		session, err := processor.sessionRepo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, session)
+		assert.Equal(t, db.SessionStatusFinished, session.Status())
+	}
+}
+
+func TestSkipOlderSeriesConcurrentAndRecovery(t *testing.T) {
+	baseTime := time.Date(2025, time.January, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("concurrent_running_not_skipped", func(t *testing.T) {
+		workflows := newMockedWorkflows()
+		processor, client, ctx := prepareProcessorTest(t, workflows)
+		processor.parallelWorkflows = 2
+
+		stop := startTestLoop(t, ctx, processor)
+		v5 := uploadVersionedSeries(t, ctx, client, 5, baseTime)
+		require.Eventually(t, func() bool {
+			return workflows.hasCreated(v5.SessionID)
+		}, 2*time.Second, 20*time.Millisecond)
+
+		// Upload v6 while v5 is still running and wait for v6 to start concurrently.
+		v6 := uploadVersionedSeries(t, ctx, client, 6, baseTime.Add(time.Hour))
+		require.Eventually(t, func() bool {
+			return workflows.hasCreated(v6.SessionID)
+		}, 2*time.Second, 20*time.Millisecond)
+
+		workflows.finish <- struct{}{}
+		workflows.finish <- struct{}{}
+		awaitNoUnfinishedSessions(t, ctx, processor.sessionRepo)
+		stop()
+
+		assert.Empty(t, workflows.finish)
+		assert.Equal(t, map[string]struct{}{
+			v5.SessionID: {},
+			v6.SessionID: {},
+		}, workflows.created)
+		for _, id := range []string{v5.SessionID, v6.SessionID} {
+			session, err := processor.sessionRepo.GetByID(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, session)
+			assert.Equal(t, db.SessionStatusFinished, session.Status())
+		}
+	})
+
+	t.Run("recover_started_session_with_newer_version", func(t *testing.T) {
+		workflows := newMockedWorkflows()
+		processor, client, ctx := prepareProcessorTest(t, workflows)
+		processor.parallelWorkflows = 2
+
+		v1 := uploadVersionedSeries(t, ctx, client, 1, baseTime)
+		v2 := uploadVersionedSeries(t, ctx, client, 2, baseTime.Add(time.Hour))
+		// Simulate crash after Start committed but before workflow started.
+		require.NoError(t, processor.sessionRepo.Start(ctx, v1.SessionID))
+
+		stop := startTestLoop(t, ctx, processor)
+		workflows.finish <- struct{}{}
+		workflows.finish <- struct{}{}
+		awaitNoUnfinishedSessions(t, ctx, processor.sessionRepo)
+		stop()
+
+		assert.Empty(t, workflows.finish)
+		assert.Equal(t, map[string]struct{}{
+			v1.SessionID: {},
+			v2.SessionID: {},
+		}, workflows.created)
+		for _, id := range []string{v1.SessionID, v2.SessionID} {
+			session, err := processor.sessionRepo.GetByID(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, session)
+			assert.Equal(t, db.SessionStatusFinished, session.Status())
+		}
+	})
+}
+
+func TestNewerSeriesVersion(t *testing.T) {
+	baseTime := time.Date(2025, time.January, 1, 12, 0, 0, 0, time.UTC)
+	oldV5 := &db.Series{ID: "old-v5", Version: 5, PublishedAt: baseTime.Add(-time.Hour)}
+	v1 := &db.Series{ID: "v1", Version: 1, PublishedAt: baseTime}
+	v2 := &db.Series{ID: "v2", Version: 2, PublishedAt: baseTime.Add(time.Hour)}
+	v3 := &db.Series{ID: "v3", Version: 3, PublishedAt: baseTime.Add(2 * time.Hour)}
+	v3Resend := &db.Series{ID: "v3-resend", Version: 3, PublishedAt: baseTime.Add(3 * time.Hour)}
+	versions := []*db.Series{oldV5, v1, v2, v3, v3Resend}
+
+	eqV1 := &db.Series{ID: "eq-v1", Version: 1, PublishedAt: baseTime}
+	eqV2 := &db.Series{ID: "eq-v2", Version: 2, PublishedAt: baseTime}
+	equalTimeVersions := []*db.Series{eqV1, eqV2}
+
+	tests := []struct {
+		name      string
+		cur       *db.Series
+		versions  []*db.Series
+		wantVer   int64
+		wantFound bool
+	}{
+		{name: "v1_finds_highest_newer_v3", cur: v1, versions: versions, wantVer: 3, wantFound: true},
+		{name: "v1_ignores_older_higher_version", cur: v1, versions: versions[:2]},
+		{name: "v3_ignores_same_version_resend", cur: v3, versions: versions},
+		{name: "old_high_version_ignores_lower", cur: oldV5, versions: versions},
+		{name: "equal_published_at_matches", cur: eqV1, versions: equalTimeVersions, wantVer: 2, wantFound: true},
+		{name: "empty_list", cur: v1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ver, found := newerSeriesVersion(tc.cur, tc.versions)
+			assert.Equal(t, tc.wantFound, found)
+			assert.Equal(t, tc.wantVer, ver)
+		})
+	}
+}
+
+func uploadVersionedSeries(t *testing.T, ctx context.Context, client *api.Client,
+	ver int, publishedAt time.Time) controller.EntityIDs {
+	return controller.UploadTestSeries(t, ctx, client, &api.Series{
+		ExtID:       fmt.Sprintf("series-v%d", ver),
+		Title:       "mm/ksm: clean up",
+		Version:     ver,
+		PublishedAt: publishedAt,
+	})
+}
+
+func (m *mockedWorkflows) hasCreated(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.created[id]
+	return ok
+}
+
+func awaitNoUnfinishedSessions(t *testing.T, ctx context.Context, sessionRepo *db.SessionRepository) {
+	require.Eventually(t, func() bool {
+		list, err := sessionRepo.ListUnfinished(ctx, 1)
+		return err == nil && len(list) == 0
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
 func startTestLoop(t *testing.T, ctx context.Context, processor *SeriesProcessor) func() {
 	loopCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -277,6 +471,12 @@ func startTestLoop(t *testing.T, ctx context.Context, processor *SeriesProcessor
 
 func prepareProcessorTest(t *testing.T, workflows workflow.Service) (*SeriesProcessor,
 	*api.Client, context.Context) {
+	processor, client, _, ctx := prepareProcessorTestWithEnv(t, workflows)
+	return processor, client, ctx
+}
+
+func prepareProcessorTestWithEnv(t *testing.T, workflows workflow.Service) (*SeriesProcessor,
+	*api.Client, *app.AppEnvironment, context.Context) {
 	env, ctx := app.TestEnvironment(t)
 	client := controller.TestServer(t, env)
 	return &SeriesProcessor{
@@ -286,5 +486,5 @@ func prepareProcessorTest(t *testing.T, workflows workflow.Service) (*SeriesProc
 		workflows:         workflows,
 		dbPollInterval:    time.Second / 10,
 		parallelWorkflows: 2,
-	}, client, ctx
+	}, client, env, ctx
 }

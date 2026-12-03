@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -129,6 +130,18 @@ func (sp *SeriesProcessor) seriesRunner(ctx context.Context, ch <-chan *db.Sessi
 
 func (sp *SeriesProcessor) handleSession(ctx context.Context, session *db.Session) {
 	defer sp.activeSessions.Delete(session.ID)
+	if session.StartedAt.IsNull() {
+		skipped, err := sp.skipIfOutdated(ctx, session)
+		if err != nil {
+			if ctx.Err() == nil {
+				app.Errorf("failed to check newer versions for session %q: %v", session.ID, err)
+			}
+			return
+		}
+		if skipped {
+			return
+		}
+	}
 	// TODO: set some sane deadline or just track indefinitely?
 	pollPeriod := sp.workflows.PollPeriod()
 	for first := true; ; first = false {
@@ -154,7 +167,11 @@ func (sp *SeriesProcessor) handleSession(ctx context.Context, session *db.Sessio
 		case workflow.StatusNotFound:
 			log.Printf("scheduling a workflow for %q", session.ID)
 			err := sp.sessionRepo.Start(ctx, session.ID)
-			if err == db.ErrSessionAlreadyStarted {
+			if errors.Is(err, db.ErrSessionAlreadyFinished) {
+				log.Printf("session %q already finished, skipping workflow start", session.ID)
+				return
+			}
+			if errors.Is(err, db.ErrSessionAlreadyStarted) {
 				// It may happen if the service was restarted right between the moment we updated the DB
 				// and actually started the workflow.
 				log.Printf("session %q was already marked as started, but there's no actual workflow", session.ID)
@@ -228,4 +245,52 @@ func (sp *SeriesProcessor) updateSessionLog(ctx context.Context, session *db.Ses
 		session.LogURI = logURI
 		return nil
 	})
+}
+
+func (sp *SeriesProcessor) skipIfOutdated(ctx context.Context, session *db.Session) (bool, error) {
+	if !session.JobID.IsNull() {
+		return false, nil
+	}
+	series, err := sp.seriesRepo.GetByID(ctx, session.SeriesID)
+	if err != nil {
+		return false, fmt.Errorf("failed to query series: %w", err)
+	}
+	if series == nil {
+		return false, nil
+	}
+	versions, err := sp.seriesRepo.ListAllVersions(ctx, series.Title)
+	if err != nil {
+		return false, fmt.Errorf("failed to query series versions: %w", err)
+	}
+	newerVersion, found := newerSeriesVersion(series, versions)
+	if !found {
+		return false, nil
+	}
+	reason := fmt.Sprintf("newer version v%d is already available", newerVersion)
+	err = sp.sessionRepo.Skip(ctx, session.ID, reason)
+	if errors.Is(err, db.ErrSessionAlreadyStarted) {
+		return false, nil
+	}
+	if errors.Is(err, db.ErrSessionAlreadyFinished) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to skip session: %w", err)
+	}
+	log.Printf("skipped session %q for series %q: %s", session.ID, session.SeriesID, reason)
+	return true, nil
+}
+
+func newerSeriesVersion(cur *db.Series, versions []*db.Series) (int64, bool) {
+	var maxVer int64
+	var found bool
+	for _, v := range versions {
+		if v.Version > cur.Version && !v.PublishedAt.Before(cur.PublishedAt) {
+			if !found || v.Version > maxVer {
+				maxVer = v.Version
+				found = true
+			}
+		}
+	}
+	return maxVer, found
 }
