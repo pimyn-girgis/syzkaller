@@ -42,6 +42,7 @@ func (repo *SeriesStatsRepository) ListOutdated(ctx context.Context, filter List
 			LEFT JOIN SeriesStats ON SeriesStats.ID = Series.ID
 			WHERE (SeriesStats.ID IS NULL OR SeriesStats.StatsVersion != @currentVersion)
 			  AND Sessions.FinishedAt IS NOT NULL
+			  AND Sessions.SkipReason IS NULL
 			ORDER BY Series.PublishedAt DESC
 			LIMIT @limit`,
 		Params: map[string]any{

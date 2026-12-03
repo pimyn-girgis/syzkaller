@@ -6,10 +6,12 @@ package db
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
 )
 
 type SessionRepository struct {
@@ -28,43 +30,80 @@ func NewSessionRepository(client *spanner.Client) *SessionRepository {
 	}
 }
 
-var ErrSessionAlreadyStarted = errors.New("the session already started")
+var (
+	ErrSessionAlreadyStarted  = errors.New("the session already started")
+	ErrSessionAlreadyFinished = errors.New("the session already finished")
+)
 
+// Start marks a waiting session as started and updates Series.LatestSessionID for non-job sessions.
 func (repo *SessionRepository) Start(ctx context.Context, sessionID string) error {
+	return repo.transitionWaiting(ctx, sessionID, true, func(now time.Time) *spanner.Mutation {
+		return spanner.Update("Sessions", []string{"ID", "StartedAt"}, []any{sessionID, now})
+	})
+}
+
+// Skip marks a waiting session as skipped with the given reason, setting StartedAt and FinishedAt to now.
+// For non-job sessions, it sets Series.LatestSessionID only if it is currently NULL.
+func (repo *SessionRepository) Skip(ctx context.Context, sessionID, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		return errors.New("skip reason must not be empty")
+	}
+	return repo.transitionWaiting(ctx, sessionID, false, func(now time.Time) *spanner.Mutation {
+		return spanner.Update("Sessions",
+			[]string{"ID", "StartedAt", "FinishedAt", "SkipReason"},
+			[]any{sessionID, now, now, reason})
+	})
+}
+
+func (repo *SessionRepository) transitionWaiting(ctx context.Context, sessionID string,
+	overwriteLatest bool, makeMutation func(time.Time) *spanner.Mutation) error {
 	_, err := repo.client.ReadWriteTransaction(ctx,
 		func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-			session, err := readEntity[Session](ctx, txn, spanner.Statement{
-				SQL:    "SELECT * from `Sessions` WHERE `ID`=@id",
-				Params: map[string]any{"id": sessionID},
-			})
+			row, err := txn.ReadRow(ctx, "Sessions", spanner.Key{sessionID},
+				[]string{"SeriesID", "StartedAt", "FinishedAt", "JobID"})
 			if err != nil {
 				return err
 			}
-			if !session.StartedAt.IsNull() {
+			var (
+				seriesID   string
+				startedAt  spanner.NullTime
+				finishedAt spanner.NullTime
+				jobID      spanner.NullString
+			)
+			if err := row.Columns(&seriesID, &startedAt, &finishedAt, &jobID); err != nil {
+				return err
+			}
+			if !finishedAt.IsNull() {
+				return ErrSessionAlreadyFinished
+			}
+			if !startedAt.IsNull() {
 				return ErrSessionAlreadyStarted
 			}
-			session.SetStartedAt(time.Now())
-			updateSession, err := spanner.UpdateStruct("Sessions", session)
-			if err != nil {
-				return err
-			}
-			if session.JobID.IsNull() {
-				series, err := readEntity[Series](ctx, txn, spanner.Statement{
-					SQL:    "SELECT * from `Series` WHERE `ID`=@id",
-					Params: map[string]any{"id": session.SeriesID},
-				})
-				if err != nil {
-					return err
+			muts := []*spanner.Mutation{makeMutation(time.Now())}
+			if jobID.IsNull() {
+				updateLatest := overwriteLatest
+				if !updateLatest {
+					seriesRow, err := txn.ReadRow(ctx, "Series", spanner.Key{seriesID},
+						[]string{"LatestSessionID"})
+					if err != nil {
+						return err
+					}
+					var latest spanner.NullString
+					if err := seriesRow.Column(0, &latest); err != nil {
+						return err
+					}
+					updateLatest = latest.IsNull()
 				}
-				series.SetLatestSession(session)
-				updateSeries, err := spanner.UpdateStruct("Series", series)
-				if err != nil {
-					return err
+				if updateLatest {
+					muts = append(muts, spanner.Update("Series",
+						[]string{"ID", "LatestSessionID"}, []any{seriesID, sessionID}))
 				}
-				return txn.BufferWrite([]*spanner.Mutation{updateSeries, updateSession})
 			}
-			return txn.BufferWrite([]*spanner.Mutation{updateSession})
+			return txn.BufferWrite(muts)
 		})
+	if spanner.ErrCode(err) == codes.NotFound {
+		return ErrEntityNotFound
+	}
 	return err
 }
 
@@ -113,7 +152,7 @@ func (repo *SessionRepository) MissingReportList(ctx context.Context, from time.
 			" AND NOT EXISTS (" +
 			"SELECT 1 FROM SessionReports WHERE SessionReports.SessionID = Sessions.ID" +
 			") AND (" +
-			"ReportLevel = 'all' OR " +
+			"(ReportLevel = 'all' AND (JobID IS NOT NULL OR SkipReason IS NULL)) OR " +
 			"((ReportLevel = 'bugs' OR ReportLevel IS NULL) AND EXISTS (" +
 			"SELECT 1 FROM Findings WHERE Findings.SessionID = Sessions.ID))" +
 			")",

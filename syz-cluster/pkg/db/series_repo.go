@@ -232,7 +232,7 @@ func (repo *SeriesRepository) ListAllVersions(ctx context.Context, title string)
 	ro := repo.client.ReadOnlyTransaction()
 	defer ro.Close()
 	return readEntities[Series](ctx, ro, spanner.Statement{
-		SQL: "SELECT ID, Version FROM SERIES where Title = @title ORDER BY Version",
+		SQL: "SELECT ID, Version, PublishedAt FROM Series WHERE Title = @title ORDER BY Version, PublishedAt",
 		Params: map[string]any{
 			"title": title,
 		},

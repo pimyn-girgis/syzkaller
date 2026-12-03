@@ -29,9 +29,14 @@ func TestSeriesStatsOutdated(t *testing.T) {
 	dtd.startSession(session1)
 	dtd.finishSession(session1)
 
+	series3 := &Series{ExtID: "series-ext-id-3"}
+	require.NoError(t, seriesRepo.Insert(ctx, series3, nil))
+	session3 := dtd.dummySession(series3)
+	require.NoError(t, NewSessionRepository(client).Skip(ctx, session3.ID, "superseded"))
+
 	list, err := repo.ListOutdated(ctx, ListOutdatedFilter{Limit: 10, CurrentVersion: "v2"})
 	require.NoError(t, err)
-	// Session2 is not yet finished.
+	// Session2 is not yet finished; Session3 is skipped.
 	require.Len(t, list, 1)
 	require.Equal(t, series1.ID, list[0].ID)
 }
