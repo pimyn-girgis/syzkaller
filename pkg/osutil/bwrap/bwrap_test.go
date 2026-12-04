@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -244,15 +245,7 @@ func TestProxyGitConnect(t *testing.T) {
 		}
 	}()
 
-	p, err := newProxy(t.TempDir(), func(ctx context.Context, hostPort string) (net.Conn, error) {
-		if _, _, err := checkProxyAddress(ctx, hostPort); err != nil {
-			return nil, err
-		}
-		var d net.Dialer
-		return d.DialContext(ctx, "tcp", ln.Addr().String())
-	})
-	require.NoError(t, err)
-	defer p.Close()
+	p := newTestProxy(t, t.TempDir(), ln.Addr().String())
 
 	// Loopback target must be blocked without hanging even if the caller (like git's
 	// atexit handler) waits for GIT_PROXY_COMMAND to exit before closing stdin.
@@ -312,6 +305,99 @@ func TestProxyGitConnect(t *testing.T) {
 	// Unbracketed IPv6 loopback must also be bracketed properly and rejected by checkProxyAddress.
 	v6BadOut, _ := exec.Command(p.scriptPath, "::1", "9418").Output()
 	assert.Empty(t, v6BadOut)
+}
+
+// TestProxyGitFetch runs a real git fetch over the git:// protocol via git-proxy.sh.
+// With protocol v2 git closes its sending side right before it starts reading the pack,
+// and the server may stay silent for a while before it sends the pack.
+// Neither of these may abort the transfer.
+func TestProxyGitFetch(t *testing.T) {
+	for _, bin := range []string{"git", "socat"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%v must be installed on CI: %v", bin, err)
+			}
+			t.Skipf("skipping test: %v", err)
+		}
+	}
+	// Don't let the host git config or the outer git environment affect the test.
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "GIT_")
+	})
+	env = append(env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v: %s", args, out)
+		return strings.TrimSpace(string(out))
+	}
+	baseDir := t.TempDir()
+	srvDir := filepath.Join(baseDir, "srv")
+	repoDir := filepath.Join(srvDir, "repo")
+	require.NoError(t, os.MkdirAll(repoDir, 0755))
+	git(repoDir, "init", "-q")
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "file"), []byte("data"), 0644))
+	git(repoDir, "add", "file")
+	git(repoDir, "-c", "user.name=test", "-c", "user.email=test@syzkaller.com", "commit", "-q", "-m", "test")
+	commit := git(repoDir, "rev-parse", "HEAD")
+
+	// Make the server silent for longer than the default socat EOF timeout (0.5s) after
+	// the client has closed its sending side.
+	hook := filepath.Join(baseDir, "pack-objects-hook.sh")
+	require.NoError(t, os.WriteFile(hook, []byte("#!/bin/sh\nsleep 1\nexec \"$@\"\n"), 0755))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	daemonDone := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			daemonDone <- err
+			return
+		}
+		defer conn.Close()
+		sock, err := conn.(*net.TCPConn).File()
+		if err != nil {
+			daemonDone <- err
+			return
+		}
+		defer sock.Close()
+		daemon := exec.Command("git", "-c", "uploadpack.packObjectsHook="+hook, "daemon", "--inetd",
+			"--export-all", "--log-destination=stderr", "--base-path="+srvDir)
+		daemon.Env = env
+		daemon.Stdin = sock
+		daemon.Stdout = sock
+		var stderr bytes.Buffer
+		daemon.Stderr = &stderr
+		if err := daemon.Run(); err != nil {
+			daemonDone <- fmt.Errorf("git daemon failed: %w\n%s", err, stderr.Bytes())
+			return
+		}
+		daemonDone <- nil
+	}()
+
+	p := newTestProxy(t, t.TempDir(), ln.Addr().String())
+
+	clientDir := filepath.Join(baseDir, "client")
+	require.NoError(t, os.Mkdir(clientDir, 0755))
+	git(clientDir, "init", "-q")
+	fetch := exec.Command("git", "-c", "protocol.version=2", "fetch", "git://8.8.8.8/repo", commit)
+	fetch.Dir = clientDir
+	fetch.Env = append(slices.Clone(env), "GIT_PROXY_COMMAND="+p.scriptPath)
+	out, err := fetch.CombinedOutput()
+	require.NoError(t, err, "output: %s", out)
+	assert.Equal(t, commit, git(clientDir, "rev-parse", "FETCH_HEAD"))
+	// The half-close must reach the server, so that it exits once the pack is sent.
+	select {
+	case err := <-daemonDone:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Error("git daemon did not exit after the fetch")
+	}
 }
 
 func TestProxyLifecycle(t *testing.T) {
@@ -661,6 +747,20 @@ func TestWrapPaths(t *testing.T) {
 	out, err = roWorkCmd.CombinedOutput()
 	require.Error(t, err, "cmd.Dir must be read-only by default: %s", out)
 	assert.NoFileExists(t, filepath.Join(workDir, "should-fail"))
+}
+
+func newTestProxy(t *testing.T, dir, targetAddr string) *proxy {
+	t.Helper()
+	p, err := newProxy(dir, func(ctx context.Context, hostPort string) (net.Conn, error) {
+		if _, _, err := checkProxyAddress(ctx, hostPort); err != nil {
+			return nil, err
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", targetAddr)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+	return p
 }
 
 func requireBwrap(t *testing.T) (uint32, uint32) {

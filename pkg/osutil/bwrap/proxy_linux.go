@@ -146,8 +146,8 @@ case "$host" in
 	*:*) host="[$host]" ;;
 esac
 export SYZ_PROXY_HDR="CONNECT $host:$2"
-exec socat 'SYSTEM:printenv SYZ_PROXY_HDR && exec cat!!STDOUT' "UNIX-CONNECT:$sock"
-`, sockPath)
+exec socat -t %d 'SYSTEM:printenv SYZ_PROXY_HDR && exec cat!!STDOUT' "UNIX-CONNECT:$sock"
+`, sockPath, int(defaultIdleTimeout/time.Second))
 	if err = os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
 		return nil, err
 	}
@@ -253,9 +253,18 @@ func (p *proxy) handleConn(ctx context.Context, client net.Conn) {
 	_ = client.SetDeadline(time.Time{})
 	_ = client.SetReadDeadline(deadline)
 	_ = targetConn.SetReadDeadline(deadline)
+	// A clean EOF from one peer is only a half-close: propagate it to the other peer and
+	// keep relaying the opposite direction. In particular, git protocol v2 closes its
+	// sending side right before it starts reading the pack. The half-open connection
+	// is still bounded by the idle timeout. On errors (or if the peer can't be
+	// half-closed) close both ends, so that a broken peer cannot hold FDs open.
 	pipe := func(dst, src net.Conn, r io.Reader) error {
-		_, _ = io.Copy(idleWriter{dst: dst, src: src, idle: p.idleTimeout}, r)
-		// Close both ends on first EOF/error so a half-open peer cannot hold FDs open.
+		_, err := io.Copy(idleWriter{dst: dst, src: src, idle: p.idleTimeout}, r)
+		if err == nil {
+			if hc, ok := dst.(interface{ CloseWrite() error }); ok && hc.CloseWrite() == nil {
+				return nil
+			}
+		}
 		_ = client.Close()
 		_ = targetConn.Close()
 		return nil
