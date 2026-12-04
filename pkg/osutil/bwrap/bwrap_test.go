@@ -18,13 +18,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestCheckProxyAddress(t *testing.T) {
@@ -219,12 +223,7 @@ func TestProxySocks5(t *testing.T) {
 }
 
 func TestProxyGitConnect(t *testing.T) {
-	if _, err := exec.LookPath("socat"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatalf("socat must be installed on CI: %v", err)
-		}
-		t.Skipf("skipping test: %v", err)
-	}
+	requireTool(t, "socat")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
@@ -312,6 +311,234 @@ func TestProxyGitConnect(t *testing.T) {
 	// Unbracketed IPv6 loopback must also be bracketed properly and rejected by checkProxyAddress.
 	v6BadOut, _ := exec.Command(p.scriptPath, "::1", "9418").Output()
 	assert.Empty(t, v6BadOut)
+}
+
+func TestProxyHalfClose(t *testing.T) {
+	requireTool(t, "socat")
+
+	t.Run("client half-close with delayed server reply", func(t *testing.T) {
+		got := make(chan string, 1)
+		addr := serveOnce(t, func(conn net.Conn) {
+			// Reply only once the client's half-close (EOF) has arrived, and take longer over it
+			// than socat's default 0.5s -t timeout: slow server replies must survive.
+			req, err := io.ReadAll(conn)
+			assert.NoError(t, err)
+			got <- string(req)
+			time.Sleep(700 * time.Millisecond)
+			_, err = conn.Write([]byte("pack-part-1\n"))
+			assert.NoError(t, err)
+			time.Sleep(100 * time.Millisecond)
+			_, err = conn.Write([]byte("pack-part-2\n"))
+			assert.NoError(t, err)
+		})
+		p := newRedirectProxy(t, t.TempDir(), addr)
+
+		cmd := testCommand(t, p.scriptPath, "8.8.8.8", "9418")
+		stdin, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		require.NoError(t, cmd.Start())
+		_, err = stdin.Write([]byte("want abc\ndone\n"))
+		require.NoError(t, err)
+		require.NoError(t, stdin.Close())
+		require.NoError(t, cmd.Wait(), "git-proxy.sh failed or hung, stderr: %s", stderr.String())
+
+		assert.Equal(t, "want abc\ndone\n", receive(t, got, "the request to reach the server"))
+		assert.Equal(t, "pack-part-1\npack-part-2\n", stdout.String())
+		assert.Empty(t, stderr.String())
+	})
+
+	t.Run("server closes first with stdin open", func(t *testing.T) {
+		addr := serveOnce(t, func(conn net.Conn) {
+			_, err := conn.Write([]byte("server-done\n"))
+			assert.NoError(t, err)
+		})
+		p := newRedirectProxy(t, t.TempDir(), addr)
+
+		stdout, stderr := runProxyScript(t, p, "8.8.8.8")
+		assert.Equal(t, "server-done\n", stdout)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("blocked target with silent open stdin", func(t *testing.T) {
+		// The proxy must turn the target down without ever trying to connect to it.
+		p, err := newProxy(t.TempDir(), func(ctx context.Context, hostPort string) (net.Conn, error) {
+			if _, _, err := checkProxyAddress(ctx, hostPort); err != nil {
+				return nil, err
+			}
+			t.Errorf("the proxy tried to connect to %v", hostPort)
+			return nil, errors.New("unexpected dial")
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, p.Close()) })
+
+		stdout, _ := runProxyScript(t, p, "127.0.0.1")
+		assert.Empty(t, stdout)
+	})
+}
+
+// A client that is gone for good must give up its connection, and with it the connection slot,
+// right away, even if the target keeps the connection open and stays silent. A client that has
+// only shut down its write side is still waiting for the reply, and must get it.
+func TestProxyClientHangUp(t *testing.T) {
+	const header, request = "CONNECT 8.8.8.8:9418\n", "want abc\ndone\n"
+
+	t.Run("full close", func(t *testing.T) {
+		addr, got := serveSilent(t)
+		client, done := handleUnixConn(t, addr)
+		_, err := client.Write([]byte(header + request))
+		require.NoError(t, err)
+		require.NoError(t, client.Close())
+		assert.Equal(t, request, receive(t, got, "the request to reach the target"))
+		receive(t, done, "the proxy to drop the connection")
+	})
+
+	t.Run("half-close then full close", func(t *testing.T) {
+		addr, got := serveSilent(t)
+		client, done := handleUnixConn(t, addr)
+		_, err := client.Write([]byte(header + request))
+		require.NoError(t, err)
+		require.NoError(t, client.CloseWrite())
+		assert.Equal(t, request, receive(t, got, "the request to reach the target"))
+		select {
+		case <-done:
+			t.Fatal("the proxy dropped a client that was still waiting for the reply")
+		case <-time.After(200 * time.Millisecond):
+		}
+		require.NoError(t, client.Close())
+		receive(t, done, "the proxy to drop the connection")
+	})
+
+	t.Run("reply after half-close", func(t *testing.T) {
+		addr := serveOnce(t, func(conn net.Conn) {
+			req, err := io.ReadAll(conn)
+			assert.NoError(t, err)
+			assert.Equal(t, request, string(req))
+			_, err = conn.Write([]byte("reply\n"))
+			assert.NoError(t, err)
+		})
+		client, done := handleUnixConn(t, addr)
+		_, err := client.Write([]byte(header + request))
+		require.NoError(t, err)
+		require.NoError(t, client.CloseWrite())
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(testTimeout)))
+		reply, err := io.ReadAll(client)
+		require.NoError(t, err)
+		assert.Equal(t, "reply\n", string(reply))
+		receive(t, done, "the proxy to drop the connection")
+		require.NoError(t, client.Close())
+	})
+}
+
+// The proxy tells a client that is gone for good from one that has only finished sending by the
+// state of its socket.
+func TestHungUp(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	ours, peer := uintptr(fds[0]), fds[1]
+	t.Cleanup(func() { assert.NoError(t, unix.Close(fds[0])) })
+	closePeer := sync.OnceValue(func() error { return unix.Close(peer) })
+	t.Cleanup(func() { assert.NoError(t, closePeer()) })
+
+	assert.False(t, hungUp(ours), "the peer is connected")
+	require.NoError(t, unix.Shutdown(peer, unix.SHUT_WR))
+	assert.False(t, hungUp(ours), "the peer has only shut down its write side")
+
+	// A signal that arrives during the check must not be taken for a hang-up, or else a client
+	// would be cut off while it is waiting for the reply. A signal only affects the thread it is
+	// sent to, and SIGURG is safe to send: the Go runtime uses it to preempt goroutines, and
+	// ignores the ones it has not asked for.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pid, tid := os.Getpid(), unix.Gettid()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if !assert.NoError(t, unix.Tgkill(pid, tid, unix.SIGURG)) {
+				return
+			}
+		}
+	})
+	interrupted := false
+	for range 10000 {
+		if hungUp(ours) {
+			interrupted = true
+			break
+		}
+	}
+	close(stop)
+	wg.Wait()
+	assert.False(t, interrupted, "a check that was interrupted by a signal reported a hang-up")
+
+	require.NoError(t, closePeer())
+	assert.True(t, hungUp(ours), "the peer has closed its socket")
+}
+
+func TestProxyGitFetch(t *testing.T) {
+	requireTool(t, "socat")
+	requireGitDaemon(t)
+	// Git exports GIT_DIR to the hooks it runs. If the test is started from one, none of its
+	// git commands may end up in the repository the hook belongs to instead of the temporary ones.
+	decoyGitDir := filepath.Join(t.TempDir(), "decoy.git")
+	t.Setenv("GIT_DIR", decoyGitDir)
+
+	serveDir := t.TempDir()
+	originDir := filepath.Join(serveDir, "repo")
+	require.NoError(t, os.MkdirAll(originDir, 0755))
+	testGit(t, originDir, nil, "init", "-q")
+	testGit(t, originDir, nil, "config", "uploadpack.allowAnySHA1InWant", "true")
+	require.NoError(t, os.WriteFile(filepath.Join(originDir, "file.txt"), []byte("hello\n"), 0644))
+	testGit(t, originDir, nil, "add", "file.txt")
+	testGit(t, originDir, nil, "commit", "-q", "-m", "initial")
+	testGit(t, originDir, nil, "tag", "v1.0")
+	require.NoError(t, os.WriteFile(filepath.Join(originDir, "file.txt"), []byte("world\n"), 0644))
+	testGit(t, originDir, nil, "commit", "-q", "-am", "second")
+	wantHash := testGit(t, originDir, nil, "rev-parse", "HEAD")
+
+	proxyDir, err := os.MkdirTemp("/tmp", "bwrap-git-proxy-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, os.RemoveAll(proxyDir)) })
+	require.NoError(t, os.Chmod(proxyDir, 0755))
+
+	p := newRedirectProxy(t, proxyDir, serveGit(t, serveDir))
+
+	for _, proto := range []string{"2", "0"} {
+		t.Run("protocol_v"+proto, func(t *testing.T) {
+			dstDir := t.TempDir()
+			testGit(t, dstDir, nil, "init", "-q")
+			testGit(t, dstDir, []string{"GIT_PROXY_COMMAND=" + p.scriptPath}, "-c", "protocol.version="+proto,
+				"fetch", "--force", "--tags", "git://8.8.8.8/repo", wantHash)
+			assert.Equal(t, wantHash, testGit(t, dstDir, nil, "rev-parse", "FETCH_HEAD"))
+			assert.Equal(t, "v1.0", testGit(t, dstDir, nil, "tag", "-l", "v1.0"))
+		})
+	}
+
+	t.Run("inside_bwrap", func(t *testing.T) {
+		uid, gid := requireBwrap(t)
+		require.NoError(t, os.Chown(p.sockPath, int(uid), int(gid)))
+
+		dstDir, err := os.MkdirTemp("/tmp", "bwrap-git-fetch-*")
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, os.RemoveAll(dstDir)) })
+		require.NoError(t, os.Chmod(dstDir, 0755))
+		require.NoError(t, os.Chown(dstDir, int(uid), int(gid)))
+
+		testSandboxedGit(t, dstDir, []Option{WithReadWrite(dstDir)}, "init", "-q")
+		testSandboxedGit(t, dstDir, []Option{WithReadWrite(dstDir), withCustomProxy(p)},
+			"fetch", "--force", "--tags", "git://8.8.8.8/repo", wantHash)
+		got := testSandboxedGit(t, dstDir, []Option{WithReadOnly(dstDir)}, "rev-parse", "FETCH_HEAD")
+		assert.Equal(t, wantHash, got)
+	})
+
+	_, err = os.Lstat(decoyGitDir)
+	assert.ErrorIs(t, err, os.ErrNotExist, "a git command of the test used the inherited GIT_DIR")
 }
 
 func TestProxyLifecycle(t *testing.T) {
@@ -661,6 +888,271 @@ func TestWrapPaths(t *testing.T) {
 	out, err = roWorkCmd.CombinedOutput()
 	require.Error(t, err, "cmd.Dir must be read-only by default: %s", out)
 	assert.NoFileExists(t, filepath.Join(workDir, "should-fail"))
+}
+
+// testTimeout bounds how long the tests wait for something that normally takes a moment, so that
+// a hang shows up as a failure instead of a stuck test. It is generous, as the tests may have
+// to share the machine with many others.
+const testTimeout = 30 * time.Second
+
+// receive returns the next value from ch, and fails the test if none arrives in time.
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	var v T
+	select {
+	case v = <-ch:
+	case <-time.After(testTimeout):
+		require.FailNow(t, "timed out waiting for "+what)
+	}
+	return v
+}
+
+// serveOnce starts a TCP server on the loopback interface that serves a single connection with
+// handler, and returns its address. The connection is closed once handler returns.
+func serveOnce(t *testing.T, handler func(conn net.Conn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	t.Cleanup(func() { assert.NoError(t, ln.Close()) })
+	wg.Go(func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { assert.NoError(t, conn.Close()) }()
+		handler(conn)
+	})
+	return ln.Addr().String()
+}
+
+// serveGit starts a server on the loopback interface that serves the git repositories below dir
+// with one git daemon per connection, and returns its address. Every daemon must end without an
+// error. A daemon exits once its client is gone, so the clients have to be gone by the time
+// the cleanup functions registered here run: proxies have to be created after the server.
+func serveGit(t *testing.T, dir string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	t.Cleanup(func() { assert.NoError(t, ln.Close()) })
+	wg.Go(func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() { runGitDaemon(t, conn, dir) })
+		}
+	})
+	return ln.Addr().String()
+}
+
+// runGitDaemon serves the git repositories below dir to the client of conn, and checks that the
+// daemon ends without an error.
+func runGitDaemon(t *testing.T, conn net.Conn, dir string) {
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !assert.True(t, ok) {
+		assert.NoError(t, conn.Close())
+		return
+	}
+	f, err := tcpConn.File()
+	assert.NoError(t, conn.Close())
+	if !assert.NoError(t, err) {
+		return
+	}
+	// The daemon is not tied to the context of the test: that one is canceled before the cleanup
+	// functions run, which could make a daemon that has just finished look like one that had to
+	// be killed. The timeout is only there for a daemon that does not notice that its client
+	// is gone.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*testTimeout)
+	defer cancel()
+	// In inetd mode the daemon logs to syslog unless told otherwise.
+	daemon := exec.CommandContext(ctx, "git", "daemon", "--inetd",
+		"--log-destination=stderr", "--export-all", "--base-path="+dir, dir)
+	daemon.Env = testGitEnv()
+	daemon.Stdin = f
+	daemon.Stdout = f
+	var stderr bytes.Buffer
+	daemon.Stderr = &stderr
+	err = daemon.Start()
+	assert.NoError(t, f.Close())
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.NoError(t, daemon.Wait(), "git daemon failed: %s", stderr.String())
+}
+
+// serveSilent starts a server like serveOnce does. The server reports what the client has sent
+// by the time it is done sending, and then keeps the connection open without ever replying.
+func serveSilent(t *testing.T) (string, <-chan string) {
+	t.Helper()
+	got, release := make(chan string, 1), make(chan struct{})
+	addr := serveOnce(t, func(conn net.Conn) {
+		req, err := io.ReadAll(conn)
+		assert.NoError(t, err)
+		got <- string(req)
+		<-release
+	})
+	t.Cleanup(func() { close(release) })
+	return addr, got
+}
+
+func newRedirectProxy(t *testing.T, dir, targetAddr string) *proxy {
+	t.Helper()
+	p, err := newProxy(dir, func(ctx context.Context, hostPort string) (net.Conn, error) {
+		if _, _, err := checkProxyAddress(ctx, hostPort); err != nil {
+			return nil, err
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", targetAddr)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, p.Close()) })
+	return p
+}
+
+// handleUnixConn runs handleConn of a proxy that connects every client to targetAddr, on the
+// server side of a new Unix socket connection. It returns the client side of that connection
+// and a channel that is closed once handleConn returns.
+func handleUnixConn(t *testing.T, targetAddr string) (*net.UnixConn, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "sock"))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, ln.Close()) }()
+	conn, err := net.Dial("unix", ln.Addr().String())
+	require.NoError(t, err)
+	client, ok := conn.(*net.UnixConn)
+	require.True(t, ok)
+	t.Cleanup(func() {
+		// The tests close the client themselves if they get that far.
+		if err := client.Close(); err != nil {
+			assert.ErrorIs(t, err, net.ErrClosed)
+		}
+	})
+	server, err := ln.Accept()
+	require.NoError(t, err)
+	p := &proxy{
+		// A connection that is not dropped when it should be must run into testTimeout first.
+		idleTimeout: 10 * testTimeout,
+		dial: func(ctx context.Context, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", targetAddr)
+		},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.handleConn(t.Context(), server)
+	}()
+	t.Cleanup(func() { <-done })
+	return client, done
+}
+
+// testCommand prepares a command that cannot block the test. If it is still running after
+// testTimeout, it is killed together with the processes it has started, which would otherwise
+// keep its output pipes open: a hang must make the command fail.
+func testCommand(t *testing.T, name string, args ...string) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+// runProxyScript runs the GIT_PROXY_COMMAND script of p for host the way git does while it has
+// nothing to send: stdin stays open and silent until the script exits. It returns the script's
+// stdout and stderr.
+func runProxyScript(t *testing.T, p *proxy, host string) (string, string) {
+	t.Helper()
+	cmd := testCommand(t, p.scriptPath, host, "9418")
+	_, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	require.NoError(t, cmd.Run(), "git-proxy.sh failed or hung, stderr: %s", stderr.String())
+	return stdout.String(), stderr.String()
+}
+
+// testGit runs git in dir with the environment from testGitEnv plus extraEnv, and returns its
+// trimmed output.
+func testGit(t *testing.T, dir string, extraEnv []string, args ...string) string {
+	t.Helper()
+	cmd := testCommand(t, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(testGitEnv(), extraEnv...)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "git %v failed or hung: %s", args, out)
+	return strings.TrimSpace(string(out))
+}
+
+// testSandboxedGit runs git in dir inside the sandbox that opts describe, and returns its
+// trimmed output.
+func testSandboxedGit(t *testing.T, dir string, opts []Option, args ...string) string {
+	t.Helper()
+	cmd := testCommand(t, "git", args...)
+	cmd.Dir = dir
+	require.NoError(t, Wrap(cmd, opts...))
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "sandboxed git %v failed or hung: %s", args, out)
+	return strings.TrimSpace(string(out))
+}
+
+// testGitEnv returns an environment for git commands that keeps them away from the repository
+// and the configuration of whoever runs the tests: git exports GIT_DIR and related variables to
+// hooks, and personal settings such as commit signing or URL rewrites would change what the
+// commands do.
+func testGitEnv() []string {
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "GIT_")
+	})
+	return append(env,
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+}
+
+// requireTool skips the test if the program is not installed.
+func requireTool(t *testing.T, name string) {
+	t.Helper()
+	if _, err := exec.LookPath(name); err != nil {
+		skipUnlessCI(t, name, err)
+	}
+}
+
+// requireGitDaemon skips the test if git or its daemon, which some distributions package
+// separately, is not installed.
+func requireGitDaemon(t *testing.T) {
+	t.Helper()
+	requireTool(t, "git")
+	cmd := exec.Command("git", "--exec-path")
+	cmd.Env = testGitEnv()
+	execPath, err := cmd.Output()
+	require.NoError(t, err)
+	if _, err := os.Stat(filepath.Join(strings.TrimSpace(string(execPath)), "git-daemon")); err != nil {
+		skipUnlessCI(t, "git daemon", err)
+	}
+}
+
+// skipUnlessCI skips the test because a prerequisite is missing. On CI all of them must be
+// present, so there the test fails instead.
+func skipUnlessCI(t *testing.T, what string, err error) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf("%v must be installed on CI: %v", what, err)
+	}
+	t.Skipf("skipping test: %v", err)
 }
 
 func requireBwrap(t *testing.T) (uint32, uint32) {

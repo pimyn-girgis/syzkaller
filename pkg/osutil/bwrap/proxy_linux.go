@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/syzkaller/pkg/log"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -131,11 +132,40 @@ func newProxy(dir string, dial func(ctx context.Context, hostPort string) (net.C
 	// removed by Close in tests): Wrap only prepares *exec.Cmd, so bwrap --ro-bind-data
 	// via cmd.ExtraFiles would leak parent FDs.
 	scriptPath := filepath.Join(dir, "git-proxy.sh")
-	// Use socat as the top-level process with a dual address (SYSTEM:...!!STDOUT) rather than
-	// a shell pipeline "(printf ...; exec cat) | exec socat ...": git's atexit handler waits
-	// for GIT_PROXY_COMMAND to exit before closing its stdin pipe, so a standalone pipeline cat
-	// would block in read(0) forever when the proxy rejects and closes the Unix socket early.
+	// Connect to the proxy Unix socket with socat (nofork) and relay the two directions
+	// independently:
+	// - git fetch-pack closes its write pipe (stdin) as soon as it finishes sending the
+	//   request while still reading the packfile, so the upload side uses unidirectional
+	//   "socat -u ... shut-down" to propagate the half-close without imposing socat's
+	//   symmetric -t timeout (0.5s default) on slow server responses.
+	// - git's atexit handler waits for GIT_PROXY_COMMAND to exit before closing stdin, so
+	//   when the download side (cat <&5) sees EOF from the proxy it immediately kills the
+	//   upload process and exits.
+	// The upload socat's stderr is discarded: socat 1.8+ logs a warning when it is killed,
+	// and -d0, which would silence only that, is rejected by socat before 1.8.
+	// The trap is set before the relay processes are started, so the PIDs it uses may still be
+	// empty, which is why they are not quoted there.
+	// Note: socat's EXEC address unescapes both at the address layer and when splitting argv,
+	// so \\\"$SYZ_PROXY_SCRIPT\\\" arrives at /bin/sh -c as "$SYZ_PROXY_SCRIPT".
 	script := fmt.Sprintf(`#!/bin/sh
+if [ "$#" = 0 ] && [ "$SYZ_PROXY_RELAY" = "1" ]; then
+	unset SYZ_PROXY_RELAY
+	up_pid=
+	dn_pid=
+	trap 'kill $up_pid $dn_pid 2>/dev/null; wait $up_pid $dn_pid 2>/dev/null; exit 143' INT TERM
+	exec 3<&0
+	printf '%%s\n' "$SYZ_PROXY_HDR" >&5 || exit 1
+	socat -u FD:3 FD:5,shut-down >/dev/null 2>&1 &
+	up_pid=$!
+	exec 3<&-
+	cat <&5 &
+	dn_pid=$!
+	wait "$dn_pid"
+	rc=$?
+	kill "$up_pid" 2>/dev/null
+	wait "$up_pid" 2>/dev/null
+	exit $rc
+fi
 sock="/run/.syz_proxy.sock"
 if [ ! -S "$sock" ]; then
 	sock=%q
@@ -146,7 +176,9 @@ case "$host" in
 	*:*) host="[$host]" ;;
 esac
 export SYZ_PROXY_HDR="CONNECT $host:$2"
-exec socat 'SYSTEM:printenv SYZ_PROXY_HDR && exec cat!!STDOUT' "UNIX-CONNECT:$sock"
+export SYZ_PROXY_SCRIPT="$0"
+export SYZ_PROXY_RELAY="1"
+exec socat "UNIX-CONNECT:$sock" 'EXEC:/bin/sh -c exec\\\ \\\"$SYZ_PROXY_SCRIPT\\\",nofork,fdin=5,fdout=5'
 `, sockPath)
 	if err = os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
 		return nil, err
@@ -253,19 +285,67 @@ func (p *proxy) handleConn(ctx context.Context, client net.Conn) {
 	_ = client.SetDeadline(time.Time{})
 	_ = client.SetReadDeadline(deadline)
 	_ = targetConn.SetReadDeadline(deadline)
-	pipe := func(dst, src net.Conn, r io.Reader) error {
-		_, _ = io.Copy(idleWriter{dst: dst, src: src, idle: p.idleTimeout}, r)
-		// Close both ends on first EOF/error so a half-open peer cannot hold FDs open.
+	closeBoth := func() {
 		_ = client.Close()
 		_ = targetConn.Close()
-		return nil
 	}
 	var eg errgroup.Group
 	eg.Go(func() error {
-		return pipe(targetConn, client, br)
+		_, err := io.Copy(idleWriter{dst: targetConn, src: client, idle: p.idleTimeout}, br)
+		// A client may finish sending while it is still receiving: git fetch-pack closes its
+		// write side as soon as the request is out and then reads the packfile. So a clean EOF
+		// from the client only half-closes the target, and the other direction keeps running
+		// for as long as the client is still there. That takes a client whose hang-up can be
+		// told apart from such a half-close, which is the case for Unix sockets, the only kind
+		// of client the proxy accepts. In all other cases both ends are closed at once, so that
+		// a client that is gone does not hold on to a connection slot until the idle timeout.
+		if uc, ok := client.(*net.UnixConn); ok && err == nil && halfClose(targetConn) {
+			waitHangUp(uc)
+		}
+		closeBoth()
+		return nil
 	})
-	_ = pipe(client, targetConn, targetConn)
+	// No client keeps sending once the target is done, so its EOF ends the connection.
+	_, _ = io.Copy(idleWriter{dst: client, src: targetConn, idle: p.idleTimeout}, targetConn)
+	closeBoth()
 	_ = eg.Wait()
+}
+
+// halfClose shuts down the write side of conn and reports whether it succeeded.
+func halfClose(conn net.Conn) bool {
+	cw, ok := conn.(interface{ CloseWrite() error })
+	return ok && cw.CloseWrite() == nil
+}
+
+// waitHangUp returns once the peer of conn has closed the connection completely, as opposed
+// to having only shut down its write side. A reader gets EOF in both cases, but only in the
+// latter one the peer still expects data. It also returns when conn is closed or its read
+// deadline expires.
+func waitHangUp(conn *net.UnixConn) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Read(hungUp)
+}
+
+// hungUp reports whether both directions of the Unix stream socket fd are shut down, which is
+// what is left of a connection once the peer has closed its socket. This does not work for TCP:
+// there a peer that has closed its socket looks the same as one that has only shut down its
+// write side. A socket that cannot be polled is reported as hung up.
+func hungUp(fd uintptr) bool {
+	// A hang-up is reported no matter which events are asked for.
+	fds := []unix.PollFd{{Fd: int32(fd)}}
+	for {
+		_, err := unix.Poll(fds, 0)
+		// A signal interrupts poll even if it does not have to wait, and Go programs get
+		// signals all the time. Giving up is not an option: waitHangUp only asks again when
+		// something happens on the socket, which may be never.
+		if err == unix.EINTR {
+			continue
+		}
+		return err != nil || fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0
+	}
 }
 
 type idleWriter struct {
