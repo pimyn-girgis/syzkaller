@@ -141,6 +141,11 @@ func (s *SeriesService) getSeries(ctx context.Context,
 	} else if series == nil {
 		return nil, ErrSeriesNotFound
 	}
+	return s.toAPISeries(ctx, series, includeBody)
+}
+
+func (s *SeriesService) toAPISeries(ctx context.Context,
+	series *db.Series, includeBody bool) (*api.Series, error) {
 	patches, err := s.seriesRepo.ListPatches(ctx, series)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch patches: %w", err)

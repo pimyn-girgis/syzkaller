@@ -385,9 +385,11 @@ type Job struct {
 }
 
 type SessionInfo struct {
-	Series              *Series `json:"series"`
-	Job                 *Job    `json:"job,omitempty"`
-	Direct              bool    `json:"direct"`
-	TriageLogURI        string  `json:"triage_log_uri,omitempty"`
-	TriageTrajectoryURI string  `json:"triage_trajectory_uri,omitempty"`
+	Series *Series `json:"series"`
+	Job    *Job    `json:"job,omitempty"`
+	Direct bool    `json:"direct"`
+	// The highest version among the newer versions of the series (0 if there are none).
+	NewerVersion        int    `json:"newer_version,omitempty"`
+	TriageLogURI        string `json:"triage_log_uri,omitempty"`
+	TriageTrajectoryURI string `json:"triage_trajectory_uri,omitempty"`
 }

@@ -100,11 +100,6 @@ func (s *SessionService) UploadSession(ctx context.Context, req *api.NewSession)
 }
 
 func (s *SessionService) GetSessionInfo(ctx context.Context, sessionID string) (*api.SessionInfo, error) {
-	series, err := s.seriesService.GetSessionSeries(ctx, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get session series: %w", err)
-	}
-
 	session, err := s.sessionRepo.GetByID(ctx, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch the session: %w", err)
@@ -112,9 +107,27 @@ func (s *SessionService) GetSessionInfo(ctx context.Context, sessionID string) (
 		return nil, fmt.Errorf("%w: %q", ErrSessionNotFound, sessionID)
 	}
 
+	dbSeries, err := s.seriesRepo.GetByID(ctx, session.SeriesID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch the series: %w", err)
+	} else if dbSeries == nil {
+		return nil, ErrSeriesNotFound
+	}
+
+	series, err := s.seriesService.toAPISeries(ctx, dbSeries, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get session series: %w", err)
+	}
+
+	newerVersion, err := s.newerVersion(ctx, dbSeries)
+	if err != nil {
+		return nil, err
+	}
+
 	info := &api.SessionInfo{
 		Series:              series,
 		Direct:              session.Direct.Bool,
+		NewerVersion:        newerVersion,
 		TriageLogURI:        session.TriageLogURI,
 		TriageTrajectoryURI: session.TriageTrajectoryURI.StringVal,
 	}
@@ -128,4 +141,17 @@ func (s *SessionService) GetSessionInfo(ctx context.Context, sessionID string) (
 	}
 
 	return info, nil
+}
+
+// newerVersion returns the highest version among the newer versions of the series (0 if there are none).
+func (s *SessionService) newerVersion(ctx context.Context, series *db.Series) (int, error) {
+	newer, err := s.seriesRepo.ListNewerVersions(ctx, series)
+	if err != nil {
+		return 0, fmt.Errorf("failed to query newer series versions: %w", err)
+	}
+	if len(newer) == 0 {
+		return 0, nil
+	}
+	// The list is ordered by version.
+	return int(newer[len(newer)-1].Version), nil
 }

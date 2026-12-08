@@ -584,3 +584,40 @@ func TestAPIGetSessionInfo(t *testing.T) {
 		CommitHash: "abcd",
 	}, info.Job.FindingGroups[0].Build)
 }
+
+func TestAPIGetSessionInfoNewerVersion(t *testing.T) {
+	env, ctx := app.TestEnvironment(t)
+	client := TestServer(t, env)
+
+	baseTime := time.Date(2025, time.January, 1, 12, 0, 0, 0, time.UTC)
+	upload := func(extID, title string, version int, offset time.Duration) EntityIDs {
+		return UploadTestSeries(t, ctx, client, &api.Series{
+			ExtID:       extID,
+			Title:       title,
+			Version:     version,
+			PublishedAt: baseTime.Add(offset),
+		})
+	}
+	v1 := upload("series-v1", "mm/ksm: clean up", 1, 0)
+	v2 := upload("series-v2", "mm/ksm: clean up", 2, time.Hour)
+	v3 := upload("series-v3", "mm/ksm: clean up", 3, 2*time.Hour)
+	other := upload("other-v1", "another series", 1, 3*time.Hour)
+
+	tests := []struct {
+		name      string
+		sessionID string
+		want      int
+	}{
+		{name: "oldest_reports_the_highest", sessionID: v1.SessionID, want: 3},
+		{name: "middle", sessionID: v2.SessionID, want: 3},
+		{name: "latest", sessionID: v3.SessionID, want: 0},
+		{name: "unrelated_title", sessionID: other.SessionID, want: 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			info, err := client.GetSessionInfo(ctx, test.sessionID)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, info.NewerVersion)
+		})
+	}
+}
