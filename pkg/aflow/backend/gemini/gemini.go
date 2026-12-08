@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
 	"maps"
 	"math/rand/v2"
 	"regexp"
@@ -244,20 +246,15 @@ func (c *client) GenerateContent(ctx context.Context, model string, cfg *backend
 		req = append(req, toGenaiContent(msg))
 	}
 
-	// Sometimes LLM requests just hang dead for tens of minutes,
-	// abort them after 10 minutes and retry. We don't stream reply tokens,
-	// so some large requests can take several minutes.
-	timedCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-
-	resp, err := c.client.Models.GenerateContent(timedCtx, c.p.modelPathPrefix+model, req, genaiCfg)
+	// Stream chunks with a per-chunk idle timeout instead of a fixed total timeout,
+	// so long deep-reasoning generations that keep emitting thought/output chunks
+	// are not aborted and restarted from scratch, while genuinely hung requests
+	// are still aborted and retried.
+	resp, err := collectStream(ctx, model, func(streamCtx context.Context) chunkStream {
+		return c.client.Models.GenerateContentStream(streamCtx, c.p.modelPathPrefix+model, req, genaiCfg)
+	})
 	if err != nil {
-		if timedCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-			// The internal 10-minute timeout expired, but the parent context is still alive.
-			// This means the LLM request hung. We should retry.
-			return nil, &backend.RetryError{Delay: time.Second, Err: err}
-		}
-		return nil, parseLLMError(err, model)
+		return nil, err
 	}
 
 	if err := parseLLMResp(resp); err != nil {
@@ -267,9 +264,108 @@ func (c *client) GenerateContent(ctx context.Context, model string, cfg *backend
 	return fromGenaiResponse(resp), nil
 }
 
+const streamIdleTimeout = 5 * time.Minute
+
+var errStreamIdleTimeout = errors.New("LLM stream idle timeout")
+
+type chunkStream = iter.Seq2[*genai.GenerateContentResponse, error]
+
+// collectStream merges the streamed chunks into a single response.
+// It aborts the stream if no chunk arrives within streamIdleTimeout.
+func collectStream(ctx context.Context, model string, stream func(context.Context) chunkStream) (
+	*genai.GenerateContentResponse, error) {
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(streamIdleTimeout, func() { cancel(errStreamIdleTimeout) })
+	defer timer.Stop()
+
+	merged := &genai.GenerateContentResponse{}
+	for chunk, err := range stream(streamCtx) {
+		if err != nil {
+			if errors.Is(context.Cause(streamCtx), errStreamIdleTimeout) {
+				log.Logf(0, "aflow/gemini: stream idle timeout after %v for model %v, retrying", streamIdleTimeout, model)
+				return nil, &backend.RetryError{Delay: time.Second, Err: errStreamIdleTimeout}
+			}
+			return nil, parseLLMError(err, model)
+		}
+		timer.Reset(streamIdleTimeout)
+		mergeStreamChunk(merged, chunk)
+	}
+	return merged, nil
+}
+
+func mergeStreamChunk(dst, chunk *genai.GenerateContentResponse) {
+	if chunk == nil {
+		return
+	}
+	if chunk.PromptFeedback != nil {
+		dst.PromptFeedback = chunk.PromptFeedback
+	}
+	if chunk.UsageMetadata != nil {
+		dst.UsageMetadata = chunk.UsageMetadata
+	}
+	if len(chunk.Candidates) == 0 || chunk.Candidates[0] == nil {
+		return
+	}
+	src := chunk.Candidates[0]
+	if len(dst.Candidates) == 0 {
+		dst.Candidates = []*genai.Candidate{{Content: &genai.Content{}}}
+	}
+	cand := dst.Candidates[0]
+	if src.FinishReason != "" && src.FinishReason != genai.FinishReasonUnspecified {
+		cand.FinishReason = src.FinishReason
+	}
+	if src.FinishMessage != "" {
+		cand.FinishMessage = src.FinishMessage
+	}
+	if src.GroundingMetadata != nil {
+		cand.GroundingMetadata = src.GroundingMetadata
+	}
+	if src.LogprobsResult != nil {
+		cand.LogprobsResult = src.LogprobsResult
+	}
+	if src.Content == nil {
+		return
+	}
+	for _, p := range src.Content.Parts {
+		if !isTextPart(p) {
+			cand.Content.Parts = append(cand.Content.Parts, p)
+			continue
+		}
+		// Skip empty trailing chunks (e.g. FinishReason/UsageMetadata-only) so they
+		// don't register as output in parseLLMResp.
+		if p.Text == "" && len(p.ThoughtSignature) == 0 {
+			continue
+		}
+		if n := len(cand.Content.Parts); n > 0 {
+			prev := cand.Content.Parts[n-1]
+			if isTextPart(prev) && prev.Thought == p.Thought && len(prev.ThoughtSignature) == 0 {
+				prev.Text += p.Text
+				prev.ThoughtSignature = p.ThoughtSignature
+				continue
+			}
+		}
+		partCopy := *p
+		cand.Content.Parts = append(cand.Content.Parts, &partCopy)
+	}
+}
+
+func isTextPart(p *genai.Part) bool {
+	return p != nil && p.FunctionCall == nil && !isUnsupportedPart(p)
+}
+
+func isUnsupportedPart(p *genai.Part) bool {
+	return p.VideoMetadata != nil || p.InlineData != nil ||
+		p.FileData != nil || p.FunctionResponse != nil ||
+		p.CodeExecutionResult != nil || p.ExecutableCode != nil
+}
+
 var rePleaseRetry = regexp.MustCompile(`Please retry in (\d+)[.s]`)
 
 func parseLLMError(err error, model string) error {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return &backend.RetryError{Delay: time.Second, IsExponential: true, Err: err}
+	}
 	var apiErr genai.APIError
 	if !errors.As(err, &apiErr) {
 		return err
@@ -324,6 +420,14 @@ func parseLLMResp(resp *genai.GenerateContentResponse) error {
 		return fmt.Errorf("empty model response")
 	}
 	candidate := resp.Candidates[0]
+	if candidate.FinishReason == "" {
+		// A stream may end without an error before the model has finished.
+		return &backend.RetryError{
+			Delay:         time.Second,
+			IsExponential: true,
+			Err:           errors.New("stream ended without finish reason"),
+		}
+	}
 	if candidate.FinishReason == genai.FinishReasonMaxTokens {
 		return &backend.OutputTokenOverflowError{Err: errors.New(string(candidate.FinishReason))}
 	}
@@ -363,9 +467,7 @@ func parseLLMResp(resp *genai.GenerateContentResponse) error {
 		if part == nil {
 			return fmt.Errorf("unexpected nil reply part")
 		}
-		if part.VideoMetadata != nil || part.InlineData != nil ||
-			part.FileData != nil || part.FunctionResponse != nil ||
-			part.CodeExecutionResult != nil || part.ExecutableCode != nil {
+		if isUnsupportedPart(part) {
 			return fmt.Errorf("unexpected reply part (%+v)", *part)
 		}
 	}
