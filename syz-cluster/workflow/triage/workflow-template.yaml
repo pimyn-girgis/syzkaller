@@ -15,35 +15,13 @@ spec:
       securityContext:
         fsGroup: 10000
         fsGroupChangePolicy: "OnRootMismatch"
-      initContainers:
-        - name: setup-repo
-          image: ${IMAGE_PREFIX}triage-action:${IMAGE_TAG}
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              git clone --shared -c remote.origin.fetch="+refs/heads/*:refs/heads/*" /kernel-repo /workdir
-              git -C /workdir commit-graph write --reachable
-              chown -R syzkaller:syzkaller /workdir
-          env:
-            - name: GIT_DISCOVERY_ACROSS_FILESYSTEM
-              value: "1"
-            - name: HOME
-              value: "/home/syzkaller"
-          volumeMounts:
-            - name: base-kernel-repo
-              mountPath: /kernel-repo
-              readOnly: true
-            - name: workdir
-              mountPath: /workdir
       container:
           image: ${IMAGE_PREFIX}triage-action:${IMAGE_TAG}
           imagePullPolicy: IfNotPresent
           command: ["/bin/triage-action"]
           args: [
             "--session", "{{workflow.parameters.session-id}}",
+            "--base_repository", "/kernel-repo",
             "--repository", "/workdir",
             "--verdict", "/output/result.json"
             ]

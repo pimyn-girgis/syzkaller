@@ -20,26 +20,22 @@ import (
 )
 
 var (
-	flagSession = flag.String("session", "", "session ID")
-	flagRepo    = flag.String("repository", "", "path to a kernel checkout")
-	flagVerdict = flag.String("verdict", "", "where to save the verdict")
+	flagSession  = flag.String("session", "", "session ID")
+	flagBaseRepo = flag.String("base_repository", "", "path to a base kernel repository to clone from")
+	flagRepo     = flag.String("repository", "", "path to a kernel checkout")
+	flagVerdict  = flag.String("verdict", "", "where to save the verdict")
 )
 
 func main() {
 	flag.Parse()
 	if *flagSession == "" || *flagRepo == "" {
 		// TODO: abort the whole workflow, no sense to retry. Alert the error.
-		app.Fatalf("--session and --repo must be set")
+		app.Fatalf("--session and --repository must be set")
 	}
 	client := app.DefaultClient()
 	ctx := context.Background()
 	output := new(bytes.Buffer)
 	tracer := &debugtracer.GenericTracer{WithTime: true, TraceWriter: output}
-
-	ws, err := workspace.New(*flagRepo, tracer)
-	if err != nil {
-		app.Fatalf("failed to initialize workspace: %v", err)
-	}
 
 	cfg, err := app.Config()
 	if err != nil {
@@ -49,7 +45,8 @@ func main() {
 	triager := &seriesTriager{
 		DebugTracer: tracer,
 		client:      client,
-		ws:          ws,
+		baseRepoDir: *flagBaseRepo,
+		repoDir:     *flagRepo,
 		config:      cfg,
 	}
 	verdict, err := triager.GetVerdict(ctx, *flagSession)
@@ -75,10 +72,30 @@ func main() {
 
 type seriesTriager struct {
 	debugtracer.DebugTracer
-	client    *api.Client
-	ws        *workspace.Workspace
-	config    *app.AppConfig
-	aiVerdict *triage.AITriageResult
+	client      *api.Client
+	baseRepoDir string
+	repoDir     string
+	ws          *workspace.Workspace
+	config      *app.AppConfig
+	aiVerdict   *triage.AITriageResult
+}
+
+func (triager *seriesTriager) ensureWorkspace() error {
+	if triager.ws != nil {
+		return nil
+	}
+	var ws *workspace.Workspace
+	var err error
+	if triager.baseRepoDir != "" {
+		ws, err = workspace.Clone(triager.baseRepoDir, triager.repoDir, true, triager.DebugTracer)
+	} else {
+		ws, err = workspace.New(triager.repoDir, triager.DebugTracer)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to initialize workspace: %w", err)
+	}
+	triager.ws = ws
+	return nil
 }
 
 func (triager *seriesTriager) Trajectory() []byte {
@@ -148,10 +165,16 @@ func (triager *seriesTriager) prepareFuzzingTask(ctx context.Context, series *ap
 		if err != nil {
 			return nil, SkipError(err.Error())
 		}
+		if err := triager.ensureWorkspace(); err != nil {
+			return nil, err
+		}
 		result, err = triager.selectFromList(series, []*api.Tree{tree})
 	} else {
 		if series.IsStableBackport() {
 			return nil, SkipError("developer stable backport skipped")
+		}
+		if err := triager.ensureWorkspace(); err != nil {
+			return nil, err
 		}
 		nonStableTrees := triage.NonStableTrees(trees)
 		result, err = triager.selectBaseCommit(series, nonStableTrees)
@@ -208,7 +231,8 @@ func (triager *seriesTriager) evaluateAI(ctx context.Context, series *api.Series
 			if err := triager.ws.CommitPatches(); err != nil {
 				return fmt.Errorf("failed to commit patch for aflow: %w", err)
 			}
-			if aiResult, err := triage.EvaluatePatch(ctx, triager.config, series, triager.DebugTracer, "/workdir"); err != nil {
+			aiResult, err := triage.EvaluatePatch(ctx, triager.config, series, triager.DebugTracer, triager.ws.Dir())
+			if err != nil {
 				triager.Logf("AI evaluation failed: %v", err)
 			} else if aiResult != nil {
 				triager.aiVerdict = aiResult

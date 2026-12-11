@@ -6,11 +6,17 @@ package workspace
 
 import (
 	"fmt"
+	"io/fs"
+	"path/filepath"
+	"time"
 
 	"github.com/google/syzkaller/pkg/debugtracer"
+	"github.com/google/syzkaller/pkg/osutil"
 	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/google/syzkaller/syz-cluster/pkg/triage"
 )
+
+const cloneTimeout = 30 * time.Minute
 
 type Workspace struct {
 	*triage.GitTreeOps
@@ -29,6 +35,39 @@ func New(dir string, tracer debugtracer.DebugTracer) (*Workspace, error) {
 		dir:        dir,
 		tracer:     tracer,
 	}, nil
+}
+
+// Clone creates a shared git clone from baseRepo into dir, optionally writes the commit graph,
+// transfers ownership to the sandbox user, and returns an initialized Workspace.
+func Clone(baseRepo, dir string, writeCommitGraph bool, tracer debugtracer.DebugTracer) (*Workspace, error) {
+	if tracer != nil {
+		tracer.Logf("cloning %q into %q", baseRepo, dir)
+	}
+	if _, err := osutil.RunCmd(cloneTimeout, "", "git", "clone", "--shared",
+		"-c", "remote.origin.fetch=+refs/heads/*:refs/heads/*", baseRepo, dir); err != nil {
+		return nil, fmt.Errorf("git clone failed: %s", osutil.VerboseMessage(err))
+	}
+	if writeCommitGraph {
+		if tracer != nil {
+			tracer.Logf("writing commit graph in %q", dir)
+		}
+		if _, err := osutil.RunCmd(cloneTimeout, dir, "git", "commit-graph", "write", "--reachable"); err != nil {
+			return nil, fmt.Errorf("git commit-graph write failed: %s", osutil.VerboseMessage(err))
+		}
+	}
+	if err := filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return osutil.SandboxChown(p)
+	}); err != nil {
+		return nil, fmt.Errorf("failed to chown workspace: %w", err)
+	}
+	return New(dir, tracer)
+}
+
+func (ws *Workspace) Dir() string {
+	return ws.dir
 }
 
 // Checkout checks out the given commit (or branch within treeName) and applies the provided patch series.
