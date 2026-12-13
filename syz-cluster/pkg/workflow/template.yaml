@@ -49,6 +49,14 @@ spec:
             continueOn:
               failed: true
     - name: process-target
+      # Only building and fuzzing take a processing slot (parallelTargets), triage does not.
+      # So when the controller runs more workflows than there are slots (parallelWorkflows >
+      # parallelTargets), the extra sessions are triaged ahead of time and wait here.
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: global-config
+              key: parallelTargets
       inputs:
         parameters:
           - name: element

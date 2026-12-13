@@ -10,3 +10,6 @@ configMapGenerator:
       disableNameSuffixHash: true
     files:
       - config.yaml=global-config.yaml
+    literals:
+      # The number of targets that may be built and fuzzed at the same time.
+      - parallelTargets=5
