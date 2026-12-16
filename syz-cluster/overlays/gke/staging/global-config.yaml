@@ -2,6 +2,9 @@
 # Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
 URL: http://unknown
 parallelWorkflows: 5
+regions:
+  us-central1:
+    parallelWorkflows: 5
 loreArchives:
   - netdev
   - linux-ext4
