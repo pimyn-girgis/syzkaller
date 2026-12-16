@@ -86,6 +86,8 @@ type Session struct {
 	Direct              spanner.NullBool   `spanner:"Direct"`
 	ReportLevel         spanner.NullString `spanner:"ReportLevel"`
 	JobID               spanner.NullString `spanner:"JobID"`
+	// The region whose controller started the session. NULL if the controller had no region configured.
+	Region spanner.NullString `spanner:"Region"`
 	// TODO: to accept more specific fuzzing assignment,
 	// add Triager, BaseRepo, BaseCommit, Config fields.
 }

@@ -45,7 +45,7 @@ func TestSeriesInsertSession(t *testing.T) {
 	withSession(0)
 
 	// Now start it.
-	err = sessionRepo.Start(ctx, session.ID)
+	err = sessionRepo.Start(ctx, session.ID, "")
 	assert.NoError(t, err)
 	withSession(1)
 }
@@ -275,10 +275,51 @@ func TestJobSessionDoesNotUpdateLatestSession(t *testing.T) {
 	err = sessionRepo.Insert(ctx, jobSession)
 	assert.NoError(t, err)
 
-	err = sessionRepo.Start(ctx, jobSession.ID)
+	err = sessionRepo.Start(ctx, jobSession.ID, "")
 	assert.NoError(t, err)
 
 	dbSeries, err = seriesRepo.GetByID(ctx, series.ID)
 	assert.NoError(t, err)
 	assert.Equal(t, session1.ID, dbSeries.LatestSessionID.StringVal)
+}
+
+func TestSessionStartRegion(t *testing.T) {
+	client, ctx := NewTransientDB(t)
+	sessionRepo := NewSessionRepository(client)
+
+	dummy := &dummyTestData{t: t, ctx: ctx, client: client}
+	series := dummy.dummySeries()
+
+	tests := []struct {
+		name   string
+		region string
+		want   spanner.NullString
+	}{
+		{
+			name:   "with region",
+			region: "region-a",
+			want:   spanner.NullString{StringVal: "region-a", Valid: true},
+		},
+		{
+			name: "without region",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := dummy.dummySession(series)
+			require.NoError(t, sessionRepo.Start(ctx, session.ID, test.region))
+
+			started, err := sessionRepo.GetByID(ctx, session.ID)
+			require.NoError(t, err)
+			assert.False(t, started.StartedAt.IsNull())
+			assert.Equal(t, test.want, started.Region)
+
+			// A repeated start must not change the recorded region.
+			err = sessionRepo.Start(ctx, session.ID, "region-b")
+			require.ErrorIs(t, err, ErrSessionAlreadyStarted)
+			restarted, err := sessionRepo.GetByID(ctx, session.ID)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, restarted.Region)
+		})
+	}
 }

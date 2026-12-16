@@ -30,7 +30,9 @@ func NewSessionRepository(client *spanner.Client) *SessionRepository {
 
 var ErrSessionAlreadyStarted = errors.New("the session already started")
 
-func (repo *SessionRepository) Start(ctx context.Context, sessionID string) error {
+// Start marks the session as started and records the region that started it.
+// An empty region is stored as NULL.
+func (repo *SessionRepository) Start(ctx context.Context, sessionID, region string) error {
 	_, err := repo.client.ReadWriteTransaction(ctx,
 		func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 			session, err := readEntity[Session](ctx, txn, spanner.Statement{
@@ -44,6 +46,7 @@ func (repo *SessionRepository) Start(ctx context.Context, sessionID string) erro
 				return ErrSessionAlreadyStarted
 			}
 			session.SetStartedAt(time.Now())
+			session.Region = spanner.NullString{StringVal: region, Valid: region != ""}
 			updateSession, err := spanner.UpdateStruct("Sessions", session)
 			if err != nil {
 				return err

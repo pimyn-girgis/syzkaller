@@ -26,6 +26,8 @@ type SeriesProcessor struct {
 	workflows         workflow.Service
 	dbPollInterval    time.Duration
 	parallelWorkflows int
+	// The name of the region the controller runs in. Empty if regions are not used.
+	region string
 
 	// activeSessions tracks sessions currently queued in memory or running in worker goroutines
 	// so streamSeries does not re-dispatch them before their FinishedAt timestamp is committed.
@@ -33,6 +35,11 @@ type SeriesProcessor struct {
 }
 
 func NewSeriesProcessor(env *app.AppEnvironment, cfg *app.AppConfig) *SeriesProcessor {
+	region := app.Region()
+	settings, err := cfg.RegionSettings(region)
+	if err != nil {
+		app.Fatalf("failed to get the region settings: %v", err)
+	}
 	workflows, err := workflow.NewArgoService()
 	if err != nil {
 		app.Fatalf("failed to initialize workflows: %v", err)
@@ -44,7 +51,8 @@ func NewSeriesProcessor(env *app.AppEnvironment, cfg *app.AppConfig) *SeriesProc
 		sessionTestRepo:   db.NewSessionTestRepository(env.Spanner),
 		dbPollInterval:    time.Minute,
 		workflows:         workflows,
-		parallelWorkflows: cfg.ParallelWorkflows,
+		parallelWorkflows: settings.ParallelWorkflows,
+		region:            region,
 	}
 }
 
@@ -153,7 +161,7 @@ func (sp *SeriesProcessor) handleSession(ctx context.Context, session *db.Sessio
 		switch status {
 		case workflow.StatusNotFound:
 			log.Printf("scheduling a workflow for %q", session.ID)
-			err := sp.sessionRepo.Start(ctx, session.ID)
+			err := sp.sessionRepo.Start(ctx, session.ID, sp.region)
 			if err == db.ErrSessionAlreadyStarted {
 				// It may happen if the service was restarted right between the moment we updated the DB
 				// and actually started the workflow.

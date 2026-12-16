@@ -261,6 +261,26 @@ func TestRecoverStartedSession(t *testing.T) {
 	stop()
 }
 
+func TestSessionRegion(t *testing.T) {
+	workflows := newMockedWorkflows()
+	processor, client, ctx := prepareProcessorTest(t, workflows)
+	processor.region = "region-a"
+
+	stop := startTestLoop(t, ctx, processor)
+
+	ids := controller.UploadTestSeries(t, ctx, client, &api.Series{
+		ExtID: "series-1",
+		Title: "series-1",
+	})
+	workflows.finish <- struct{}{}
+	awaitFinishedSessions(t, processor.seriesRepo, 1)
+	stop()
+
+	session, err := processor.sessionRepo.GetByID(ctx, ids.SessionID)
+	require.NoError(t, err)
+	assert.Equal(t, "region-a", session.Region.StringVal)
+}
+
 func startTestLoop(t *testing.T, ctx context.Context, processor *SeriesProcessor) func() {
 	loopCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup

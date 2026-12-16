@@ -52,7 +52,7 @@ func (d *dummyTestData) dummySession(series *Series) *Session {
 
 func (d *dummyTestData) startSession(session *Session) {
 	sessionRepo := NewSessionRepository(d.client)
-	err := sessionRepo.Start(d.ctx, session.ID)
+	err := sessionRepo.Start(d.ctx, session.ID, "")
 	assert.NoError(d.t, err)
 }
 
