@@ -59,6 +59,12 @@ func TestEnvironment(t *testing.T) (*AppEnvironment, context.Context) {
 	}, ctx
 }
 
+// Region returns the name of the region the app is deployed in.
+// It is empty for deployments that do not use regions.
+func Region() string {
+	return os.Getenv("REGION")
+}
+
 func DefaultSpannerURI() (pkgspanner.ParsedURI, error) {
 	rawURI := os.Getenv("SPANNER_DATABASE_URI")
 	if rawURI == "" {

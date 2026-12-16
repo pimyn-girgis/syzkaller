@@ -7,8 +7,10 @@ package app
 
 import (
 	"fmt"
+	"maps"
 	"net/mail"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -23,7 +25,11 @@ type AppConfig struct {
 	// Public URL of the web dashboard (without / at the end).
 	URL string `yaml:"URL"`
 	// How many workflows are scheduled in parallel.
+	// It applies to a controller that runs without a region name.
 	ParallelWorkflows int `yaml:"parallelWorkflows"`
+	// Per-region settings, keyed by the region name.
+	// A controller that runs with a region name takes its settings from here.
+	Regions map[string]*RegionConfig `yaml:"regions"`
 	// What Lore archives are to be polled for new patch series.
 	LoreArchives []string `yaml:"loreArchives"`
 	// Explicit list to listen to for direct series.
@@ -34,6 +40,24 @@ type AppConfig struct {
 	Trees []*api.Tree `yaml:"trees"`
 	// AI configuration (e.g. LLM secrets).
 	AI *AIConfig `yaml:"aiConfig"`
+}
+
+type RegionConfig struct {
+	// How many workflows the region's controller schedules in parallel.
+	ParallelWorkflows int `yaml:"parallelWorkflows"`
+}
+
+// RegionSettings returns the settings of the given region.
+// An empty region stands for a deployment without regions and uses the top-level settings.
+func (c AppConfig) RegionSettings(region string) (*RegionConfig, error) {
+	if region == "" {
+		return &RegionConfig{ParallelWorkflows: c.ParallelWorkflows}, nil
+	}
+	cfg := c.Regions[region]
+	if cfg == nil {
+		return nil, fmt.Errorf("region %q is not listed in regions", region)
+	}
+	return cfg, nil
 }
 
 type AIConfig struct {
@@ -160,6 +184,18 @@ func (c AppConfig) Validate() error {
 	}
 	if err := ensureURL("url", c.URL); err != nil {
 		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Regions)) {
+		if name == "" {
+			return fmt.Errorf("regions: the region name must not be empty")
+		}
+		region := c.Regions[name]
+		if region == nil {
+			return fmt.Errorf("regions: %q has no settings", name)
+		}
+		if region.ParallelWorkflows < 0 {
+			return fmt.Errorf("regions: %q: parallelWorkflows must be non-negative", name)
+		}
 	}
 	if c.EmailReporting != nil {
 		if err := c.EmailReporting.Validate(); err != nil {
